@@ -1,0 +1,4 @@
+{
+  "name": "example-tensorflow",
+  "jobs": [{"cmd": "${PYTHON_TF:-python3} examples/python/tf_matmul.py --seed {index}", "repeat": 32}]
+}

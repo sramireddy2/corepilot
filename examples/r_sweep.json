@@ -1,0 +1,4 @@
+{
+  "name": "example-r",
+  "jobs": [{"cmd": "${RSCRIPT:-Rscript} examples/r/dt_agg.R {index}", "repeat": 48}]
+}

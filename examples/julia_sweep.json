@@ -1,0 +1,4 @@
+{
+  "name": "example-julia",
+  "jobs": [{"cmd": "${JULIA:-julia} examples/julia/threads.jl {index}", "repeat": 48}]
+}

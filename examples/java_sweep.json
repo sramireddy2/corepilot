@@ -1,0 +1,4 @@
+{
+  "name": "example-java",
+  "jobs": [{"cmd": "${JAVA:-java} examples/java/Primes.java {index}", "repeat": 48}]
+}

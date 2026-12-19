@@ -1,0 +1,4 @@
+{
+  "name": "example-go",
+  "jobs": [{"cmd": "${GOPRIMES:-build/goprimes} --seed {index}", "repeat": 48}]
+}

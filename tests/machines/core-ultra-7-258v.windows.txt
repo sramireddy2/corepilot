@@ -1,0 +1,35 @@
+model Intel(R) Core(TM) Ultra 7 258V
+cores 8 logical 8
+memory 33864142848
+package smt=0 efficiency=0 mask=0xff
+core smt=0 efficiency=1 mask=0x1
+cache level=1 type=2 size=49152 line=64 ways=12 mask=0x1
+cache level=1 type=1 size=65536 line=64 ways=16 mask=0x1
+cache level=2 type=0 size=2621440 line=64 ways=10 mask=0x1
+cache level=3 type=0 size=12582912 line=64 ways=12 mask=0xf
+core smt=0 efficiency=1 mask=0x2
+cache level=1 type=2 size=49152 line=64 ways=12 mask=0x2
+cache level=1 type=1 size=65536 line=64 ways=16 mask=0x2
+cache level=2 type=0 size=2621440 line=64 ways=10 mask=0x2
+core smt=0 efficiency=1 mask=0x4
+cache level=1 type=2 size=49152 line=64 ways=12 mask=0x4
+cache level=1 type=1 size=65536 line=64 ways=16 mask=0x4
+cache level=2 type=0 size=2621440 line=64 ways=10 mask=0x4
+core smt=0 efficiency=1 mask=0x8
+cache level=1 type=2 size=49152 line=64 ways=12 mask=0x8
+cache level=1 type=1 size=65536 line=64 ways=16 mask=0x8
+cache level=2 type=0 size=2621440 line=64 ways=10 mask=0x8
+core smt=0 efficiency=0 mask=0x10
+cache level=1 type=2 size=32768 line=64 ways=8 mask=0x10
+cache level=1 type=1 size=65536 line=64 ways=8 mask=0x10
+cache level=2 type=0 size=4194304 line=64 ways=16 mask=0xf0
+core smt=0 efficiency=0 mask=0x20
+cache level=1 type=2 size=32768 line=64 ways=8 mask=0x20
+cache level=1 type=1 size=65536 line=64 ways=8 mask=0x20
+core smt=0 efficiency=0 mask=0x40
+cache level=1 type=2 size=32768 line=64 ways=8 mask=0x40
+cache level=1 type=1 size=65536 line=64 ways=8 mask=0x40
+core smt=0 efficiency=0 mask=0x80
+cache level=1 type=2 size=32768 line=64 ways=8 mask=0x80
+cache level=1 type=1 size=65536 line=64 ways=8 mask=0x80
+numa node=0 mask=0xff

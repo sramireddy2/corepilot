@@ -1,0 +1,139 @@
+#pragma once
+// Runs batches of jobs at a given configuration: a single-threaded epoll loop over
+// pidfds (job exits), a signalfd (Ctrl-C, SIGTERM, SIGHUP) and a timerfd (timeouts, progress).
+
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <signal.h>
+
+#include "apps.hpp"
+#include "config.hpp"
+#include "energy.hpp"
+#include "jobs.hpp"
+#include "placement.hpp"
+#include "process.hpp"
+#include "topology.hpp"
+
+namespace corepilot {
+
+enum class PinMode {
+  Auto,  // confine each job to its own CPUs whenever every thread can have one
+  On,    // also when oversubscribed
+  Off,   // leave everything to the kernel scheduler
+};
+
+// The CPU sets jobs of this shape would be confined to, after applying the pin mode.
+Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin);
+
+// The environment a job runs with: the job file's own variables, then the thread counts
+// and runtime policies for this shape.
+std::vector<std::pair<std::string, std::string>> job_environment(const JobSet& jobs, const AppReport& apps,
+                                                                 const EnvContext& ctx);
+
+struct ExecOptions {
+  PinMode pin = PinMode::Auto;
+  AppReport apps;         // what the jobs were detected to be; steers their environment
+  double timeout_s = 0;   // per job; 0 means no limit
+  std::string log_dir;    // job output goes to <log_dir>/job-NNNN.log; empty discards it
+  bool perf = true;
+  bool progress = true;   // live status line when stderr is a terminal
+  EnergyMeter* energy = nullptr;  // sampled while jobs run, if given
+};
+
+struct JobResult {
+  size_t job = 0;
+  ExecConfig cfg;
+  std::string phase;
+  ExitStatus status;
+  bool timed_out = false;
+  std::string error;  // set when the job could not be started at all
+
+  bool ok() const { return error.empty() && !timed_out && status.ok(); }
+};
+
+struct WaveStats {
+  ExecConfig cfg;
+  size_t launched = 0;
+  size_t succeeded = 0;
+  size_t failed = 0;
+  double wall_s = 0;
+  double cpu_s = 0;
+  long max_rss_kb = 0;  // largest single job
+  bool pinned = false;
+  bool abandoned = false;           // the wave ran past its time limit and was cut short
+  bool stopped_early = false;       // the caller asked to stop starting new jobs
+  std::vector<size_t> unfinished;   // jobs that were cut short or never started; run them again
+  PerfSample perf;
+  double energy_j = -1;             // energy used during the wave; negative if not measured
+
+  size_t completed() const { return succeeded + failed; }
+  double throughput() const { return wall_s > 0 ? static_cast<double>(succeeded) / wall_s : 0.0; }
+};
+
+struct WaveOptions {
+  // If positive and the wave is still running after this long, its running jobs are
+  // killed and reported in `unfinished` instead of as results.
+  double give_up_after_s = 0;
+
+  // Called after each job finishes with the wave's stats so far and its elapsed time.
+  // Returning true stops new jobs from starting; running ones finish normally and the
+  // rest are reported in `unfinished`.
+  std::function<bool(const WaveStats&, double)> stop_early;
+};
+
+class Executor {
+ public:
+  Executor(const Topology& topo, const JobSet& jobs, ExecOptions options);
+  ~Executor();
+  Executor(const Executor&) = delete;
+  Executor& operator=(const Executor&) = delete;
+
+  // Runs the given jobs with at most cfg.workers at a time and returns when all are done.
+  // After an interrupt, jobs not yet started are skipped.
+  WaveStats run_wave(ExecConfig cfg, std::span<const size_t> job_ids, std::string_view phase,
+                     const WaveOptions& wave = {});
+
+  // How later waves place their jobs.
+  void set_pin(PinMode pin) { opts_.pin = pin; }
+
+  bool interrupted() const { return interrupted_; }
+  const std::vector<JobResult>& results() const { return results_; }
+
+  void set_total(size_t total) { total_ = total; }
+  void clear_status();  // erase the live status line before printing something else
+
+ private:
+  struct Running {
+    Child child;
+    size_t job = 0;
+    double kill_at = 0;  // when to escalate to SIGKILL; 0 if not scheduled
+    bool timed_out = false;
+    bool abandoned = false;  // killed because its wave was given up on
+  };
+
+  Running launch(size_t job, ExecConfig cfg, const std::vector<int>* cpus,
+                 const std::vector<std::pair<std::string, std::string>>& env);
+  void on_signal(std::vector<std::optional<Running>>& slots);
+  void on_tick(std::vector<std::optional<Running>>& slots);
+  void draw_status(ExecConfig cfg, std::string_view phase, size_t running, size_t wave_done, double wave_start);
+
+  const Topology& topo_;
+  const JobSet& jobs_;
+  ExecOptions opts_;
+  UniqueFd epoll_fd_, signal_fd_, timer_fd_;
+  sigset_t old_mask_{};
+  std::vector<JobResult> results_;
+  size_t total_ = 0;
+  bool interrupted_ = false;
+  bool tty_ = false;
+  bool status_shown_ = false;
+  double last_energy_sample_s_ = 0;
+};
+
+}  // namespace corepilot

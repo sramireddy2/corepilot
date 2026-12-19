@@ -1,0 +1,4 @@
+{
+  "name": "example-torch",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/torch_train.py --seed {index}", "repeat": 48}]
+}

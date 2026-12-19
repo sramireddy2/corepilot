@@ -1,0 +1,6 @@
+{
+  "name": "example-omp",
+  "jobs": [
+    {"cmd": "${BURN:-build/burn} --mode omp --work 15", "repeat": 48}
+  ]
+}

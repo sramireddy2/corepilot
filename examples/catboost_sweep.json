@@ -1,0 +1,4 @@
+{
+  "name": "example-catboost",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/catboost_fit.py --seed {index}", "repeat": 24}]
+}

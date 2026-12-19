@@ -1,0 +1,4 @@
+{
+  "name": "example-lightgbm",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/lgbm_fit.py --seed {index}", "repeat": 24}]
+}

@@ -1,0 +1,4 @@
+{
+  "name": "example-polars",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/polars_agg.py --seed {index}", "repeat": 48}]
+}

@@ -1,0 +1,4 @@
+{
+  "name": "example-sklearn-grid",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/sklearn_grid.py --seed {index}", "repeat": 24}]
+}

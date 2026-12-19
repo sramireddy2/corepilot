@@ -1,0 +1,4 @@
+{
+  "name": "example-duckdb",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/duckdb_agg.py --seed {index}", "repeat": 24}]
+}

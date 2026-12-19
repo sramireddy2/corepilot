@@ -1,0 +1,4 @@
+{
+  "name": "example-xgboost",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/xgb_fit.py --seed {index}", "repeat": 48}]
+}

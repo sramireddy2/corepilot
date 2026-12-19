@@ -1,0 +1,4 @@
+{
+  "name": "example-numba",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/numba_prange.py --seed {index}", "repeat": 24}]
+}

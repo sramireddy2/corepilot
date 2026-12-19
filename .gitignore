@@ -1,0 +1,6 @@
+build/
+corepilot-logs/
+*.report.json
+__pycache__/
+*.pyc
+examples/rust/target/

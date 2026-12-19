@@ -1,0 +1,4 @@
+{
+  "name": "example-plain-python",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/pure_backtest.py --seed {index}", "repeat": 48}]
+}

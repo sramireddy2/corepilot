@@ -1,0 +1,6 @@
+{
+  "name": "example-cpu",
+  "jobs": [
+    {"cmd": "${BURN:-build/burn} --mode cpu --work 30 --serial 0.25", "repeat": 64}
+  ]
+}

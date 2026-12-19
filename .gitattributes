@@ -1,0 +1,2 @@
+# Every script here runs under Linux (WSL included), so text files keep LF endings on every checkout.
+* text=auto eol=lf

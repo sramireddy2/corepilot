@@ -1,0 +1,6 @@
+{
+  "name": "example-mem",
+  "jobs": [
+    {"cmd": "${BURN:-build/burn} --mode mem --work 40 --mem-mb 384", "repeat": 64}
+  ]
+}

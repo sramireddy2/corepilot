@@ -1,0 +1,4 @@
+{
+  "name": "example-numpy",
+  "jobs": [{"cmd": "${PYTHON:-python3} examples/python/numpy_linalg.py --seed {index}", "repeat": 48}]
+}

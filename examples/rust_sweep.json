@@ -1,0 +1,4 @@
+{
+  "name": "example-rust",
+  "jobs": [{"cmd": "${RAYON_DEMO:-build/rust/release/rayon_demo} {index}", "repeat": 48}]
+}
