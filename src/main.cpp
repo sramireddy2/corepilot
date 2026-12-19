@@ -29,6 +29,7 @@
 #include "executor.hpp"
 #include "jobs.hpp"
 #include "load.hpp"
+#include "pressure.hpp"
 #include "json.hpp"
 #include "optimizer.hpp"
 #include "perf.hpp"
@@ -80,6 +81,11 @@ sweep options:
   --threads N             threads per job (fixed mode; default: 1)
   --max-workers N         never run more than N jobs at once
   --max-explore FRAC      share of the jobs that may be used to explore (default 0.35)
+  --no-predict            measure every candidate shape; by default, a shape is skipped when
+                          even jobs as fast as one running alone could not catch up
+  --no-pressure           keep the number of jobs at once even while the kernel reports
+                          tasks stalled waiting for memory; by default it is lowered,
+                          and running jobs beyond it are paused until there is room
   --patience K            abandon a trial once it is K times slower than the best shape
                           so far; its unfinished jobs are run again later (default 3,
                           0 never abandons)
@@ -345,6 +351,19 @@ int cmd_info(Args& args) {
                                load->busy ? "left unpinned so the kernel can move them out of the way"
                                           : "pinned to the CPUs chosen for them");
     }
+    if (this_machine) {
+      const auto cpu = read_pressure("cpu"), memory = read_pressure("memory"), io = read_pressure("io");
+      if (cpu || memory || io) {
+        const auto pct = [](const std::optional<PressureLine>& p) {
+          return p ? std::format("{:.1f}%", p->avg10) : std::string("unknown");
+        };
+        std::cout << std::format("{:<10} in the last 10 s some task waited for a CPU {} of the time, for memory {}, "
+                                 "for disk {}\n", "Pressure", pct(cpu), pct(memory), pct(io));
+      } else {
+        std::cout << std::format("{:<10} not reported by this kernel: a sweep cannot tell when its jobs run short "
+                                 "of memory\n", "Pressure");
+      }
+    }
   }
 
   const ShapeSpace space = shape_space(topo);
@@ -584,7 +603,7 @@ struct SweepOptions {
   int workers = 0, threads = 0, max_workers = 0;
   PinMode pin = PinMode::Auto;
   double timeout_s = 0, explore_fraction = 0.35, patience = 3.0;
-  bool explore = false, dry_run = false, learn = true, perf = true;
+  bool explore = false, dry_run = false, learn = true, perf = true, predict = true, pressure = true;
 };
 
 SweepOptions parse_sweep(Args& args) {
@@ -603,6 +622,8 @@ SweepOptions parse_sweep(Args& args) {
     else if (flag == "--report") o.report = args.value(flag);
     else if (flag == "--name") o.name = args.value(flag);
     else if (flag == "--explore") o.explore = true;
+    else if (flag == "--no-predict") o.predict = false;
+    else if (flag == "--no-pressure") o.pressure = false;
     else if (flag == "--dry-run") o.dry_run = true;
     else if (flag == "--no-learn") o.learn = false;
     else if (flag == "--no-perf") o.perf = false;
@@ -657,7 +678,7 @@ void write_report(const std::string& path, const JobSet& jobs, const Topology& t
                   const ExecConfig& selected, double total_wall, const std::vector<Arm>& arms,
                   const std::vector<JobResult>& results, const AppReport& apps, const Placement& placement,
                   const EnergySummary& energy, const ShapeEnergy& shape_energy,
-                  const std::optional<PinCheck>& pin_check) {
+                  const std::optional<PinCheck>& pin_check, const std::string& pressure_json) {
   std::ofstream out(path);
   if (!out) throw Error("cannot write report '" + path + "'");
   out << "{\n";
@@ -683,6 +704,7 @@ void write_report(const std::string& path, const JobSet& jobs, const Topology& t
   } else {
     out << "  \"pin_check\": null,\n";
   }
+  out << "  \"pressure\": " << pressure_json << ",\n";
   if (energy.joules) {
     out << std::format("  \"energy\": {{\"joules\": {:.1f}, \"watts\": {:.2f}, \"joules_per_job\": {:.2f}, "
                        "\"source\": \"{}\", \"scope\": \"{}\"}},\n",
@@ -779,6 +801,7 @@ int cmd_sweep(Args& args) {
   params.total_jobs = n;
   params.explore_fraction = o.explore_fraction;
   params.max_rounds = o.mode == "grid" ? 1 : 8;
+  params.predict = o.predict;
   SuccessiveHalving search(candidates, params);
 
   if (o.mode != "fixed") {
@@ -838,6 +861,7 @@ int cmd_sweep(Args& args) {
   eopts.timeout_s = o.timeout_s;
   eopts.log_dir = o.log_dir;
   eopts.perf = o.perf;
+  eopts.heed_memory_pressure = o.pressure;
   EnergyMeter meter = EnergyMeter::open();
   if (meter.available()) eopts.energy = &meter;
   ShapeEnergy shape_energy;
@@ -849,6 +873,7 @@ int cmd_sweep(Args& args) {
   size_t succeeded = 0, failed = 0;
   bool aborted = false;
   const double start = monotonic_seconds();
+  const PressureTotals pressure_start = read_pressure_totals();
   meter.sample_at(start);
   const uint64_t mem_total_kb = topo.memory_budget_bytes() / 1024;
 
@@ -867,6 +892,20 @@ int cmd_sweep(Args& args) {
     }
     exec.clear_status();
     std::cout << wave_line(phase, s) << std::endl;
+    if (s.fewest_at_once > 0) {
+      // Tasks were stalled waiting for memory, and the wave ran fewer jobs at once to let
+      // it pass. Shapes with more jobs at once than it settled on are out of the running.
+      const std::string paused =
+          s.paused > 0 ? std::format(", pausing running jobs {} time{} until there was room", s.paused,
+                                     s.paused == 1 ? "" : "s")
+                       : "";
+      std::cout << std::format("memory pressure: some task was stalled waiting for memory up to {:.0f}% of the time; "
+                               "jobs at once lowered from {} to {}{} (--no-pressure keeps them)\n",
+                               s.memory_stall * 100.0, cfg.workers, s.fewest_at_once, paused);
+      search.prune_workers_above(s.fewest_at_once,
+                                 std::format("dropped: memory pressure with more than {} job{} at once",
+                                             s.fewest_at_once, s.fewest_at_once == 1 ? "" : "s"));
+    }
     if (o.learn && s.succeeded > 0 && !exec.interrupted()) {
       store.append(ProfileRecord{"sweep", jobs.name, machine, cfg, s.succeeded, s.wall_s,
                                  static_cast<long long>(std::time(nullptr))});
@@ -997,6 +1036,9 @@ int cmd_sweep(Args& args) {
                                human_duration(arm.wall_s), arm.throughput() * 60.0, energy, status);
     }
   }
+  if (search.skipped_by_prediction() > 0) {
+    std::cout << "skipped shapes were not measured: they could not have caught up (--no-predict measures every shape)\n";
+  }
   std::cout << std::format("selected {}: {} concurrent job{}, {} thread{} each\n", selected.str(), selected.workers,
                            selected.workers == 1 ? "" : "s", selected.threads, selected.threads == 1 ? "" : "s");
   const Placement final_placement = resolve_placement(topo, selected, o.pin);
@@ -1010,6 +1052,19 @@ int cmd_sweep(Args& args) {
     energy.source = meter.source() == EnergyMeter::Source::Rapl ? "rapl" : "battery";
     energy.scope = meter.scope();
     std::cout << "energy: " << energy_text(meter, start, finish, succeeded) << "\n";
+  }
+
+  // How much of the sweep some task spent stalled, by resource (the whole machine's).
+  std::string pressure_json = "null";
+  if (const PressureTotals pressure_end = read_pressure_totals(); pressure_end.any()) {
+    const auto cpu = stalled_share(pressure_start.cpu_us, pressure_end.cpu_us, total_wall);
+    const auto memory = stalled_share(pressure_start.memory_us, pressure_end.memory_us, total_wall);
+    const auto io = stalled_share(pressure_start.io_us, pressure_end.io_us, total_wall);
+    const auto pct = [](const std::optional<double>& s) { return s ? std::format("{:.0f}%", *s * 100.0) : "unknown"; };
+    const auto num = [](const std::optional<double>& s) { return s ? std::format("{:.4f}", *s) : "null"; };
+    std::cout << std::format("pressure: some task waited for a CPU {} of the time, for memory {}, for disk {}\n",
+                             pct(cpu), pct(memory), pct(io));
+    pressure_json = std::format("{{\"cpu\": {}, \"memory\": {}, \"io\": {}}}", num(cpu), num(memory), num(io));
   }
 
   // What the measurements imply for the whole sweep, at the slowest and the selected shape.
@@ -1054,7 +1109,7 @@ int cmd_sweep(Args& args) {
 
   if (!o.report.empty()) {
     write_report(o.report, jobs, topo, o.mode, selected, total_wall, search.arms(), exec.results(), apps,
-                 final_placement, energy, shape_energy, pin_check);
+                 final_placement, energy, shape_energy, pin_check, pressure_json);
     std::cout << "report written to " << o.report << "\n";
   }
 

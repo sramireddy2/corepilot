@@ -17,6 +17,7 @@
 #include "energy.hpp"
 #include "jobs.hpp"
 #include "placement.hpp"
+#include "pressure.hpp"
 #include "process.hpp"
 #include "topology.hpp"
 
@@ -44,6 +45,11 @@ struct ExecOptions {
   bool perf = true;
   bool progress = true;   // live status line when stderr is a terminal
   EnergyMeter* energy = nullptr;  // sampled while jobs run, if given
+  // Run fewer jobs at once while the kernel reports tasks stalled on memory (see
+  // pressure.hpp). The readings come from `pressure_dir`, or the usual place if empty.
+  bool heed_memory_pressure = true;
+  std::string pressure_dir;
+  MemoryGovernor::Params pressure;
 };
 
 struct JobResult {
@@ -71,6 +77,9 @@ struct WaveStats {
   std::vector<size_t> unfinished;   // jobs that were cut short or never started; run them again
   PerfSample perf;
   double energy_j = -1;             // energy used during the wave; negative if not measured
+  int fewest_at_once = 0;           // lowest limit on jobs at once set for memory pressure; 0 if never lowered
+  int paused = 0;                   // times a running job was paused to get down to that limit
+  double memory_stall = 0;          // largest share of an interval with tasks stalled on memory
 
   size_t completed() const { return succeeded + failed; }
   double throughput() const { return wall_s > 0 ? static_cast<double>(succeeded) / wall_s : 0.0; }
@@ -115,6 +124,9 @@ class Executor {
     double kill_at = 0;  // when to escalate to SIGKILL; 0 if not scheduled
     bool timed_out = false;
     bool abandoned = false;  // killed because its wave was given up on
+    bool paused = false;     // stopped (SIGSTOP) until memory pressure eases
+    double paused_at = 0;
+    double paused_s = 0;     // time spent paused so far; does not count towards a timeout
   };
 
   Running launch(size_t job, ExecConfig cfg, const std::vector<int>* cpus,
@@ -134,6 +146,7 @@ class Executor {
   bool tty_ = false;
   bool status_shown_ = false;
   double last_energy_sample_s_ = 0;
+  std::optional<MemoryGovernor> governor_;  // one for all waves: a lowered limit carries over
 };
 
 }  // namespace corepilot

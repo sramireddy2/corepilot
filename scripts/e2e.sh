@@ -363,6 +363,56 @@ else
   skipped "energy of a sweep" "no readable energy counters, and not running on battery"
 fi
 
+echo "== shapes that cannot catch up"
+if [ "$ncpu" -ge 4 ]; then
+  # Half of each job stays on one thread, so one job alone on every thread is far from
+  # fast enough for one job at a time to match many at once.
+  printf '{"jobs": [{"cmd": "%s --mode omp --work 15 --serial 0.5", "repeat": 48}]}\n' "$BURN" > "$W/serial.json"
+  out=$($B sweep --jobs "$W/serial.json" --no-learn --log-dir none 2>&1); code=$?
+  is "a sweep of half-serial jobs exits 0" $code 0
+  has "a shape that could not catch up is skipped without being measured" "$out" ' 0 jobs .* skipped: at most [0-9.]+ jobs/min'
+  has "and the sweep says so" "$out" '^skipped shapes were not measured'
+  has "every job still runs" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
+  out=$($B sweep --jobs "$W/serial.json" --no-learn --log-dir none --no-predict 2>&1)
+  hasnt "--no-predict measures every shape" "$out" 'skipped: at most'
+  hasnt "and leaves none unmeasured" "$out" ' 0 jobs '
+else
+  skipped "shapes that cannot catch up" "fewer than 4 CPUs"
+fi
+
+echo "== memory pressure"
+# The kernel's pressure files, played by a directory of our own: a loop reports tasks
+# stalled on memory three quarters of the time, as too many jobs at once would cause.
+P="$W/psi"; mkdir -p "$P"
+for f in cpu io memory; do echo "some avg10=0.00 avg60=0.00 avg300=0.00 total=0" > "$P/$f"; done
+has "info shows the pressure readings" "$(COREPILOT_PRESSURE_DIR=$P $B info 2>&1)" '^Pressure +in the last 10 s some task waited for a CPU 0\.0% of the time, for memory 0\.0%, for disk 0\.0%'
+has "info says so when the kernel has none" "$(COREPILOT_PRESSURE_DIR=$W/absent $B info 2>&1)" '^Pressure +not reported by this kernel'
+printf '{"jobs": [{"cmd": "sleep 1.5", "repeat": 16}]}\n' > "$W/slow.json"
+pump() {
+  t=0
+  while :; do
+    t=$((t + 150000))
+    printf 'some avg10=75.00 avg60=0.00 avg300=0.00 total=%s\n' "$t" > "$P/memory.new" && mv "$P/memory.new" "$P/memory"
+    sleep 0.2
+  done
+}
+pump & pump_pid=$!
+out=$(COREPILOT_PRESSURE_DIR=$P $B sweep --jobs "$W/slow.json" --mode fixed --workers 4 --threads 1 --no-learn --log-dir none --report "$W/psi.json" 2>&1); code=$?
+is "a sweep under memory pressure exits 0" $code 0
+has "it runs fewer jobs at once" "$out" '^memory pressure: some task was stalled waiting for memory up to [0-9]+% of the time; jobs at once lowered from 4 to [123], pausing running jobs [0-9]+ times? until there was room '
+has "and still finishes every job" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
+has "the sweep reports the pressure it saw" "$out" '^pressure: some task waited for a CPU 0% of the time, for memory [0-9]+%, for disk 0%'
+if python3 -c "
+import json
+r = json.load(open('$W/psi.json'))
+assert r['pressure']['memory'] > 0.5 and r['pressure']['cpu'] == 0 and r['pressure']['io'] == 0, r['pressure']
+" 2>"$W/err"; then ok "and so does the JSON report"; else bad "and so does the JSON report" "$(cat "$W/err")"; fi
+out=$(COREPILOT_PRESSURE_DIR=$P $B sweep --jobs "$W/slow.json" --mode fixed --workers 4 --threads 1 --no-learn --log-dir none --no-pressure 2>&1)
+hasnt "--no-pressure keeps the jobs at once" "$out" '^memory pressure:'
+kill $pump_pid 2>/dev/null; wait $pump_pid 2>/dev/null
+out=$(COREPILOT_PRESSURE_DIR=$P $B sweep --jobs "$W/slow.json" --mode fixed --workers 4 --threads 1 --no-learn --log-dir none 2>&1)
+hasnt "without stalls nothing is lowered" "$out" '^memory pressure:'
+
 echo "== a machine busy with other work"
 if [ "$ncpu" -ge 4 ]; then
   half=$((ncpu / 2))

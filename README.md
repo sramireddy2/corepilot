@@ -95,6 +95,28 @@ passes the signal to every running job's process group, waits three seconds, the
 what is left. (If corepilot itself is killed with SIGKILL, each job's main process dies
 with it, but processes that job had forked can survive; cgroups will close that gap.)
 
+**Running short of memory.** Jobs that do not fit in memory together get next to nothing
+done: the kernel spends its time moving their pages to swap and back. While a wave runs,
+CorePilot reads the kernel's pressure files (`/proc/pressure`, Linux 4.20 and newer) every
+two seconds. When some task was stalled waiting for memory a fifth of the time or more
+(time stalled on the disk counts too while pages are going out to swap and coming back),
+it halves the number of jobs that may be active:
+
+```
+memory pressure: some task was stalled waiting for memory up to 86% of the time; jobs at once lowered from 8 to 1, pausing running jobs 8 times until there was room (--no-pressure keeps them)
+```
+
+Running jobs beyond the limit are paused (`SIGSTOP`, the newest first) and continued
+(`SIGCONT`) as the others finish, and no new job starts while one is paused. After three
+calm readings the limit goes up by one; a raise that brings the stalls straight back is
+undone, and the next one waits twice as long. The limit carries over to the sweep's later
+waves, and shapes with more jobs at once are dropped from the search. Nothing is killed
+and no job runs twice, and time spent paused does not count towards `--timeout`. A job
+that must not stand still (one holding a connection that times out, say) is a reason for
+`--no-pressure`. Pressure on the CPUs and the disk is not acted on; the summary and the
+report (`pressure`) say how much of the sweep some task spent waiting for each, and
+`corepilot info` shows the current readings.
+
 Modes:
 
 | Mode | What it does |
@@ -114,15 +136,30 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
    second thread are only compared on how many run at once (`8x1 4x1`).
 2. **Successive halving.** Each candidate runs one wave of real jobs, the slower half is
    dropped, the survivors run twice as many, until one is left or 35% of the jobs have
-   been used (`--max-explore`). Shapes with few workers go first, so memory per job is
-   known before many jobs run at once; shapes that would not fit in 85% of RAM (or of the
+   been used (`--max-explore`). The first trial is a single job with the machine to
+   itself, on as many threads as any candidate gives a job, so memory per job is known
+   before many jobs run at once; shapes that would not fit in 85% of RAM (or of the
    cgroup memory limit) are dropped.
-3. **Abandoning hopeless trials.** A trial that has taken three times as long as the best
+3. **Skipping shapes that cannot catch up.** That first job also sets a ceiling for the
+   other shapes: jobs run several at once will not each be faster than one was alone, so
+   `W` jobs at a time finish at most `W` jobs in the time that one took. The most
+   promising shape is measured second, and any shape whose ceiling is more than 25% below
+   the best rate measured is dropped without spending jobs on it:
+
+   ```
+   8x1     8 jobs     0.57s     841.6 jobs/min  selected
+   2x4     0 jobs     0.00s       0.0 jobs/min  skipped: at most 493.9 jobs/min (2 at a time, none faster than the 0.24s a job took alone), against 841.6 measured at 8x1
+   ```
+
+   The ceiling is not trusted for a shape that gives a job more threads than the first
+   job had, nor when the first job turned out slower than the jobs of the next wave
+   (threads were hurting it). `--no-predict` measures every shape.
+4. **Abandoning hopeless trials.** A trial that has taken three times as long as the best
    shape would need for the same jobs is killed and its jobs go back in the queue
    (`--patience`). This bounds the cost of trying a shape that turns out to be terrible.
-4. **Ties go to fewer threads.** Shapes within 3% of the best are treated as equal and
+5. **Ties go to fewer threads.** Shapes within 3% of the best are treated as equal and
    the one keeping fewer threads busy wins: same speed, less heat.
-5. **Pinned or not.** Whether confining jobs to chosen CPUs pays is measured as well. At
+6. **Pinned or not.** Whether confining jobs to chosen CPUs pays is measured as well. At
    the chosen shape, two waves of jobs run left to the kernel, then two waves confined
    (one each when fewer than six waves of jobs are left, none when fewer than three).
    Jobs stay confined unless leaving them free was more than 5% faster:
@@ -133,10 +170,10 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
 
    `--pin on` and `--pin off` skip this, as does `--mode fixed`, which measures nothing,
    and a machine already found busy with other work, where jobs are not confined anyway.
-6. **Self-correction.** The remaining jobs run at the chosen shape. Once three waves have
+7. **Self-correction.** The remaining jobs run at the chosen shape. Once three waves have
    finished, their rate is compared with the runner-up's; if the chosen shape is clearly
    behind, CorePilot stops starting jobs at that shape and moves the rest to the rival.
-7. **Memory.** Every measurement is appended to a profile store. The next sweep with the
+8. **Memory.** Every measurement is appended to a profile store. The next sweep with the
    same name on the same machine re-checks only the three best shapes it has seen. The
    pinning check is not remembered; it is made again each time.
 
@@ -518,6 +555,46 @@ itself (see [How the hardware is used](#how-the-hardware-is-used)). Note that un
 it cannot see Windows programs such as the ones in these two runs, only what runs inside
 WSL.
 
+**Skipping shapes that cannot catch up** saved nothing that could be measured here. Sweeps
+of 48 jobs, run in pairs with and without `--no-predict`, plugged in:
+
+| Workload | skipping (default) | `--no-predict` |
+|---|---|---|
+| Synthetic OpenMP jobs, half serial | 7.2 s | 7.8 s |
+| DuckDB aggregations | 104 s, 89 s | 89 s, 85 s |
+| Numba parallel loops | 61 s, 50 s | 48 s, 48 s |
+
+Each sweep skipped one shape, `1x4`, whose trial is a single job; the differences are
+within what two runs of the same sweep differ by. With five candidate shapes and trials
+this short there is little to save. A machine with more shapes to compare may gain more;
+none was measured. A first version went further, fitting from the first job's CPU time
+how much of a job runs on one thread, and skipped three shapes of five. It predicted
+DuckDB at `2x4` to do 24 to 27 jobs a minute where it measured 32 to 39, and in one full
+search `2x4` came out fastest, so it was taken out in favour of the ceiling, which
+cannot be wrong in that way and rules out less.
+
+**Running short of memory**, with real jobs: 24 jobs that each stream over 300 MB, inside
+a systemd scope limited to 800 MB (`MemoryHigh`), so that two fit and three do not, and
+only that scope swaps.
+
+| | Time for 24 jobs |
+|---|---|
+| No limit, 8 at once | 7.1 s |
+| Limit, 2 at once (what fits) | 12.4 s |
+| Limit, 8 at once, `--no-pressure` | none finished when stopped after 90 s (nor after 10 minutes in an earlier run) |
+| Limit, 8 at once | 61 s, 43 s |
+| Limit, adaptive (too few jobs to compare shapes, so `8x1`) | 45 s |
+
+Left alone, the eight jobs keep each other from finishing. With the limit lowered and the
+running jobs paused, everything finishes, at three to five times the cost of having
+known the right number: within the first second the eight jobs push 1.4 GB out to swap,
+and all of it has to be read back as the paused jobs are continued. That is paid once in
+a sweep, since the limit carries over to later waves. Two things were learnt on the way.
+Holding back new jobs without pausing running ones did nothing (none of the eight had
+finished after ten minutes). And the kernel's memory reading alone understates this: while
+nothing was getting done it showed tasks stalled on memory 3 to 13% of the time and on
+the disk 70 to 90%, which is why disk stalls count while pages move both ways.
+
 To repeat the sweeps (any Python with the three libraries will do):
 
 ```bash
@@ -536,7 +613,9 @@ for its thread variables and CPU set, a restricted affinity mask, a cgroup CPU q
 systemd user scope), the JSON report, warm starts, joblib nesting, each runtime it can find
 (Polars, PyTorch, TensorFlow, R, Julia, a JVM, Go, Rust, CMake) reporting the thread count
 it was given, the energy of a sweep, that jobs are left unpinned beside busy loops on half
-the CPUs, failures, timeouts, and that Ctrl-C leaves no process
+the CPUs, that a shape which cannot catch up is skipped, that a sweep runs fewer jobs at
+once and pauses running ones while a stand-in for the kernel's pressure files reports
+stalls on memory, failures, timeouts, and that Ctrl-C leaves no process
 behind. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
 names a Python that can import TensorFlow, which usually needs an environment of its own;
 `RSCRIPT`, `JULIA`, `JAVA` and `CARGO` say where those are when they are not on `PATH`.
@@ -605,6 +684,8 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Energy | RAPL counters and the battery gauge. The battery path is measured for real on the development laptop and agrees with Windows' own reading; **the RAPL path is tested only against a synthetic counter tree**, since WSL2 has no RAPL |
 | Process control | fork/exec, process groups, pidfd + epoll, signalfd, timerfd, affinity, timeouts |
 | Adaptive sweep, grid, fixed | Works |
+| Skipping shapes that cannot catch up | Works, and saves little here: see [Measured on this machine](#measured-on-this-machine) |
+| Fewer jobs at once under memory pressure | Works on a kernel with pressure stall information; tested with real jobs made to swap inside a memory-limited systemd scope (see [Measured on this machine](#measured-on-this-machine)), and in the suites against stand-in pressure files. **Not tested** with the whole machine short of memory, nor with jobs that react badly to being paused |
 | Per-command thread learning (`run`) | Works |
 | Profile store | Tab-separated log in `~/.local/share/corepilot/profiles.tsv` |
 
@@ -657,6 +738,7 @@ src/perf.*           perf_event_open counters for a process tree
 src/energy.*         energy from RAPL counters or the battery gauge
 src/process.*        fork/exec with affinity, environment, pidfd, counters
 src/load.*           what other programs are using of the CPUs, from /proc/stat
+src/pressure.*       the kernel's pressure readings, and the limit on jobs at once they set
 src/executor.*       epoll loop that runs waves of jobs
 src/optimizer.*      candidate shapes and successive halving
 src/profile_store.*  stored measurements

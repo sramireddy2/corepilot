@@ -17,6 +17,7 @@
 #include "executor.hpp"
 #include "jobs.hpp"
 #include "load.hpp"
+#include "pressure.hpp"
 #include "json.hpp"
 #include "optimizer.hpp"
 #include "perf.hpp"
@@ -314,6 +315,124 @@ TEST(topology_numa_and_cache_domains) {
   CHECK((space.thread_counts == std::vector<int>{4}));
 }
 
+static bool near(double x, double want) { return x > want - 1e-9 && x < want + 1e-9; }
+
+TEST(rate_ceiling_from_a_job_alone) {
+  const Probe probe{{1, 8}, 3.0};  // one job alone on 8 threads took 3 s
+  CHECK(near(*rate_ceiling(probe, {1, 4}), 1.0 / 3.0));
+  CHECK(near(*rate_ceiling(probe, {2, 4}), 2.0 / 3.0));
+  CHECK(near(*rate_ceiling(probe, {8, 1}), 8.0 / 3.0));
+  CHECK(near(*rate_ceiling(probe, {1, 8}), 1.0 / 3.0));
+  // With more threads than the probe had, a job might be faster: no ceiling.
+  CHECK(!rate_ceiling(probe, {1, 16}));
+  CHECK(!rate_ceiling(Probe{{1, 8}, 0.0}, {1, 4}));
+}
+
+// Runs a search against a machine on which a job is `serial` + `parallel` seconds of work
+// (the parallel part spreads over the job's threads) and a core's speed falls in a
+// straight line to `full_speed` when all `cpus` are busy. Returns the shapes measured.
+static std::vector<ExecConfig> simulate_search(SuccessiveHalving& search, double serial, double parallel, int cpus,
+                                               double full_speed) {
+  std::vector<ExecConfig> order;
+  while (const auto trial = search.next()) {
+    order.push_back(trial->cfg);
+    const double alone = serial + parallel / trial->cfg.threads;
+    const double load = std::min<double>(trial->cfg.workers * (serial + parallel) / alone, cpus);
+    const double speed = 1.0 - (1.0 - full_speed) * load / cpus;
+    const double waves = static_cast<double>(trial->jobs) / trial->cfg.workers;
+    search.report(trial->cfg, trial->jobs, trial->jobs, waves * alone / speed);
+  }
+  return order;
+}
+
+TEST(search_skips_shapes_that_cannot_win) {
+  SuccessiveHalving::Params params;
+  params.total_jobs = 48;
+  const std::vector<ExecConfig> candidates = {{8, 1}, {4, 2}, {2, 4}, {1, 8}, {1, 4}};
+  const auto measured = [](const std::vector<ExecConfig>& order, ExecConfig cfg) {
+    return std::find(order.begin(), order.end(), cfg) != order.end();
+  };
+  {
+    // Jobs that are mostly serial. One alone on 8 threads takes 5.7 s; eight at once do
+    // 0.7 jobs/s. One or two at a time cannot come near that; four at a time might.
+    SuccessiveHalving search(candidates, params);
+    const auto order = simulate_search(search, 5.0, 3.0, 8, 0.7);
+    CHECK(order.size() >= 3);
+    CHECK(order.size() >= 3 && order[0] == (ExecConfig{1, 8}) && order[1] == (ExecConfig{8, 1}) &&
+          order[2] == (ExecConfig{4, 2}));
+    CHECK(!measured(order, {1, 4}) && !measured(order, {2, 4}));
+    CHECK(search.skipped_by_prediction() == 2);
+    CHECK(search.best() == (ExecConfig{8, 1}));
+    size_t noted = 0;
+    for (const auto& arm : search.arms()) noted += arm.note.starts_with("skipped: at most") ? 1 : 0;
+    CHECK(noted == 2);
+  }
+  {
+    // The same search told not to predict measures all five, fewest workers first.
+    SuccessiveHalving::Params off = params;
+    off.predict = false;
+    SuccessiveHalving search(candidates, off);
+    const auto order = simulate_search(search, 5.0, 3.0, 8, 0.7);
+    CHECK(order.size() >= 5);
+    CHECK(order.size() >= 2 && order[0] == (ExecConfig{1, 4}) && order[1] == (ExecConfig{1, 8}));
+    CHECK(search.best() == (ExecConfig{8, 1}));
+    CHECK(search.skipped_by_prediction() == 0);
+  }
+  {
+    // Jobs that scale perfectly: one alone on 8 threads is so quick that even one at a
+    // time might match eight at once. Nothing can be ruled out, so nothing is skipped.
+    SuccessiveHalving search(candidates, params);
+    const auto order = simulate_search(search, 0.0, 8.0, 8, 0.7);
+    CHECK(search.skipped_by_prediction() == 0);
+    CHECK(order.size() >= 5);
+  }
+  {
+    // A job that was slower alone on 8 threads (20 s) than each of eight at once (5 s):
+    // threads hurt it, the ceiling means nothing, and every shape is measured.
+    SuccessiveHalving search(candidates, params);
+    size_t trials = 0;
+    while (const auto trial = search.next()) {
+      ++trials;
+      const double waves = static_cast<double>(trial->jobs) / trial->cfg.workers;
+      search.report(trial->cfg, trial->jobs, trial->jobs, waves * (trial->cfg.threads == 8 ? 20.0 : 5.0));
+    }
+    CHECK(trials >= 5);
+    CHECK(search.skipped_by_prediction() == 0);
+  }
+  {
+    // A first job that fails is no probe.
+    SuccessiveHalving search(candidates, params);
+    const auto first = search.next();
+    CHECK(first.has_value());
+    search.report(first->cfg, 1, 0, 1.0);
+    size_t trials = 1;
+    while (const auto trial = search.next()) {
+      ++trials;
+      search.report(trial->cfg, trial->jobs, trial->jobs, 1.0);
+    }
+    CHECK(trials >= 5);
+    CHECK(search.skipped_by_prediction() == 0);
+  }
+  {
+    // A wave of eight in which a job failed does not settle whether the probe can be
+    // trusted; the next clean wave does.
+    SuccessiveHalving search(candidates, params);
+    auto t = search.next();   // 1x8
+    search.report(t->cfg, 1, 1, 6.0);
+    t = search.next();        // 8x1
+    CHECK(t && t->cfg == (ExecConfig{8, 1}));
+    search.report(t->cfg, 8, 7, 11.0);
+    CHECK(search.skipped_by_prediction() == 0);
+    t = search.next();        // 1x4, back in the usual order
+    CHECK(t && t->cfg == (ExecConfig{1, 4}));
+    search.report(t->cfg, 1, 1, 7.0);
+    t = search.next();        // 2x4
+    CHECK(t && t->cfg == (ExecConfig{2, 4}));
+    search.report(t->cfg, 2, 2, 8.0);   // clean: the probe (6 s) was quicker than a job here (8 s)
+    // 8x1 did 7 jobs in 11 s; nothing left unmeasured can be ruled out against that.
+    CHECK(search.skipped_by_prediction() == 0);
+  }
+}
 TEST(pin_check_sizes_and_verdict) {
   // Two waves each way when at least six are left, one when at least three, else none.
   CHECK(pin_check_jobs(48, 8) == 16);
@@ -330,6 +449,125 @@ TEST(pin_check_sizes_and_verdict) {
   CHECK(!unpinned_is_faster(10.0, 10.4));
   CHECK(unpinned_is_faster(10.0, 10.6));
   CHECK(!unpinned_is_faster(0.0, 0.0));
+}
+
+TEST(pressure_lines) {
+  const std::string text = "some avg10=1.50 avg60=0.25 avg300=0.05 total=123456\n"
+                           "full avg10=0.10 avg60=0.00 avg300=0.00 total=789\n";
+  const auto some = parse_pressure(text);
+  CHECK(some.has_value());
+  CHECK(some && near(some->avg10, 1.5) && near(some->avg60, 0.25) && near(some->avg300, 0.05));
+  CHECK(some && some->total_us == 123456);
+  const auto full = parse_pressure(text, "full");
+  CHECK(full && full->total_us == 789 && near(full->avg10, 0.1));
+  // The CPU file of older kernels has no "full" line.
+  CHECK(!parse_pressure("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", "full"));
+  CHECK(!parse_pressure(""));
+  CHECK(!parse_pressure("some avg10=x avg60=0 avg300=0 total=1\n"));
+  CHECK(!parse_pressure("some avg10=1.00 avg60=0.00 avg300=0.00\n"));
+  CHECK(!parse_pressure("something avg10=1.00 total=4\n"));
+
+  CHECK(near(*stalled_share(1'000'000, 1'500'000, 2.0), 0.25));
+  CHECK(near(*stalled_share(0, 9'000'000, 2.0), 1.0));
+  CHECK(!stalled_share(std::nullopt, 5, 2.0));
+  CHECK(!stalled_share(5, 4, 2.0));
+  CHECK(!stalled_share(1, 2, 0.0));
+
+  TempDir tmp;
+  tmp.write("memory", text);
+  const auto read = read_pressure("memory", tmp.path.string());
+  CHECK(read && read->total_us == 123456);
+  CHECK(!read_pressure("io", tmp.path.string()));
+  const PressureTotals totals = read_pressure_totals(tmp.path.string());
+  CHECK(totals.any() && totals.memory_us && *totals.memory_us == 123456 && !totals.cpu_us && !totals.io_us);
+}
+
+TEST(memory_governor_lowers_and_restores) {
+  MemoryGovernor g(8);  // looks every 2 s; 20% stalled or more halves, under 5% three times raises
+  CHECK(g.update(0.0, 0, 8) == 8);            // the first reading is only a starting point
+  CHECK(g.update(1.0, 900'000, 8) == 8);      // too soon to look again
+  CHECK(g.lowest() == 0);
+  CHECK(g.update(2.0, 1'000'000, 8) == 4);    // stalled half of the last 2 s
+  CHECK(g.update(4.0, 2'000'000, 4) == 4);    // the reading right after a cut does not count
+  CHECK(g.update(6.0, 3'000'000, 6) == 4);    // 6 still active: the cut has not taken effect yet
+  CHECK(g.update(8.0, 4'000'000, 4) == 2);    // now it has, and the stalls go on
+  CHECK(g.lowest() == 2);
+  CHECK(near(g.worst(), 0.5));
+  CHECK(g.update(10.0, 4'200'000, 2) == 2);   // 10%: neither lowered nor counted as calm
+  CHECK(g.update(12.0, 4'200'000, 2) == 2);
+  CHECK(g.update(14.0, 4'200'000, 2) == 2);
+  CHECK(g.update(16.0, 4'200'000, 2) == 3);   // three calm readings in a row
+  CHECK(g.lowest() == 2);                     // the lowest it has been stays on record
+  for (int i = 0; i < 20; ++i) g.update(18.0 + 2.0 * i, 4'200'000, 3);
+  CHECK(g.limit() == 8);                      // back up, and never past the wave's own count
+
+  MemoryGovernor two(2);
+  two.update(0.0, 0, 2);
+  CHECK(two.update(2.0, 2'000'000, 2) == 1);
+  CHECK(two.update(4.0, 4'000'000, 1) == 1);  // never below one
+  CHECK(two.update(6.0, 6'000'000, 1) == 1);
+  CHECK(two.lowest() == 1);
+
+  // The next wave starts from what this one found, whatever its own number of jobs.
+  MemoryGovernor waves(8);
+  waves.update(0.0, 0, 8);
+  CHECK(waves.update(2.0, 2'000'000, 8) == 4);
+  waves.begin_wave(8);
+  CHECK(waves.limit() == 4 && waves.lowest() == 0 && waves.worst() == 0);
+  waves.begin_wave(2);
+  CHECK(waves.limit() == 2);
+  waves.begin_wave(8);
+  CHECK(waves.limit() == 8);  // two of two was no restriction
+  MemoryGovernor fresh(2);
+  fresh.begin_wave(8);
+  CHECK(fresh.limit() == 8);
+
+  // A counter that goes backwards (another source, a wrapped value) reads as no stall.
+  MemoryGovernor odd(4);
+  odd.update(0.0, 5'000'000, 4);
+  CHECK(odd.update(2.0, 1'000'000, 4) == 4);
+  CHECK(odd.lowest() == 0);
+}
+
+TEST(memory_governor_counts_swap_thrashing) {
+  // Readings are {memory stall, disk stall, pages swapped in, pages swapped out}.
+  // Disk stalls alone are not memory pressure: jobs reading files.
+  MemoryGovernor disk(4);
+  disk.update(0.0, MemoryReading{0, 0, 0, 0}, 4);
+  CHECK(disk.update(2.0, MemoryReading{100'000, 1'600'000, 0, 0}, 4) == 4);
+  // Nor is a continued job reading its pages back: swapped in, nothing swapped out.
+  CHECK(disk.update(4.0, MemoryReading{200'000, 3'200'000, 100'000, 0}, 4) == 4);
+  // Pages going out and coming back while tasks wait for the disk: thrashing, though the
+  // memory stall itself is only 5%.
+  CHECK(disk.update(6.0, MemoryReading{300'000, 4'800'000, 200'000, 100'000}, 4) == 2);
+  CHECK(near(disk.worst(), 0.8));
+
+  // A raise that brings the stalls straight back makes the next raise wait twice as long.
+  MemoryGovernor g(4);
+  uint64_t stall = 0;
+  double t = 0;
+  const auto calm = [&](int active) { t += 2.0; return g.update(t, stall, active); };
+  const auto busy = [&](int active) { t += 2.0; stall += 1'000'000; return g.update(t, stall, active); };
+  g.update(t, stall, 4);
+  CHECK(busy(4) == 2);
+  for (int i = 0; i < 2; ++i) CHECK(calm(2) == 2);
+  CHECK(calm(2) == 3);   // three calm readings: try three again
+  CHECK(busy(3) == 2);   // the stalls are back: the raise is undone, by one and not by half
+  for (int i = 0; i < 5; ++i) CHECK(calm(2) == 2);
+  CHECK(calm(2) == 3);   // now it took six
+}
+
+TEST(swap_counts) {
+  TempDir tmp;
+  CHECK(!read_swap_counts(tmp.path.string()));
+  tmp.write("vmstat", "nr_free_pages 1000\npswpin 42\npswpout 7\npgfault 99\n");
+  const auto counts = read_swap_counts(tmp.path.string());
+  CHECK(counts && counts->in == 42 && counts->out == 7);
+  CHECK(!read_memory_reading(tmp.path.string()));  // no memory pressure file: nothing to go by
+  tmp.write("memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=5\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+  tmp.write("io", "some avg10=0.00 avg60=0.00 avg300=0.00 total=9\n");
+  const auto reading = read_memory_reading(tmp.path.string());
+  CHECK(reading && reading->memory_us == 5 && reading->io_us == 9 && reading->swapins == 42 && reading->swapouts == 7);
 }
 
 TEST(load_from_proc_stat) {
@@ -1331,6 +1569,50 @@ TEST(executor_abandons_slow_waves) {
   CHECK(s.unfinished.size() == 4);
   CHECK(exec.results().size() == 1);
   CHECK(!exec.interrupted());
+}
+
+TEST(executor_runs_fewer_jobs_under_memory_pressure) {
+  const Topology topo = discover_topology();
+  TempDir tmp;
+  const std::string dir = tmp.path.string();
+  const std::string calm = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0";
+  tmp.write("memory", calm);
+  // Every job, as it starts, writes the time into the stand-in pressure file, as
+  // microseconds of stall: while jobs keep starting, the stall grows as fast as time passes.
+  const JobSet jobs = sleep_jobs(
+      12, "printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=%s\\n' $(($(date +%s%N) / 1000)) > " + dir +
+              "/memory.$$ && mv " + dir + "/memory.$$ " + dir + "/memory; sleep 0.4");
+  const auto ids = all_ids(jobs);
+  ExecOptions opts;
+  opts.progress = false;
+  opts.pressure_dir = dir;
+  opts.pressure.interval_s = 0.1;
+  {
+    Executor exec(topo, jobs, opts);
+    const WaveStats s = exec.run_wave({4, 1}, ids, "test");
+    CHECK(s.succeeded == 12 && s.failed == 0 && s.unfinished.empty());  // slower, but nothing is lost
+    CHECK(s.fewest_at_once >= 1 && s.fewest_at_once <= 3);
+    CHECK(s.memory_stall > 0.5);
+    CHECK(s.paused >= 1);  // four had started together: one of them had to wait
+  }
+  {
+    // Told not to heed it, the same wave keeps four at once.
+    tmp.write("memory", calm);
+    ExecOptions deaf = opts;
+    deaf.heed_memory_pressure = false;
+    Executor exec(topo, jobs, deaf);
+    const WaveStats s = exec.run_wave({4, 1}, ids, "test");
+    CHECK(s.succeeded == 12 && s.fewest_at_once == 0 && s.paused == 0);
+  }
+  {
+    // No pressure file at all (an old kernel): nothing changes.
+    ExecOptions none = opts;
+    none.pressure_dir = dir + "/absent";
+    const JobSet quick = sleep_jobs(4, "sleep 0.05");
+    Executor exec2(topo, quick, none);
+    const WaveStats s = exec2.run_wave({4, 1}, all_ids(quick), "test");
+    CHECK(s.succeeded == 4 && s.fewest_at_once == 0);
+  }
 }
 
 TEST(executor_stops_early_on_request) {

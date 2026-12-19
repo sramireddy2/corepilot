@@ -40,6 +40,16 @@ ShapeSpace shape_space(const Topology& topo);
 std::vector<ExecConfig> candidate_configs(const ShapeSpace& space, size_t job_count);
 std::vector<ExecConfig> candidate_configs(int logical_cpus, int physical_cores, size_t job_count);
 
+// One job measured by itself, with the machine to itself: the first trial of a search.
+struct Probe {
+  ExecConfig cfg;      // one worker, several threads
+  double alone_s = 0;  // how long the job took
+};
+
+// A ceiling on the jobs per second of a shape: its jobs, run several at once, will not
+// each be faster than the probe's job was alone. Nothing for a shape that gives a job more
+// threads than the probe had, where a job might well be faster.
+std::optional<double> rate_ceiling(const Probe& probe, const ExecConfig& cfg);
 // Whether confining jobs to chosen CPUs pays is measured as well, once a shape is chosen:
 // some jobs are run left to the kernel, then as many confined. This is how many jobs to
 // run each way: two waves of them if plenty are left, one if enough are, and none when
@@ -76,6 +86,11 @@ class SuccessiveHalving {
     double explore_fraction = 0.35;  // at most this share of the jobs is used to explore
     int max_rounds = 8;              // 1 gives a plain grid search
     double tie_tolerance = 0.03;     // configs this close to the best count as tied
+    // Skip a shape without measuring it when its ceiling (see rate_ceiling) is this far
+    // below the best rate measured. The margin allows for a job being somewhat faster on
+    // fewer threads than the probe's job was on all of them.
+    bool predict = true;
+    double predict_margin = 0.25;
   };
 
   SuccessiveHalving(std::vector<ExecConfig> candidates, Params params);
@@ -85,6 +100,9 @@ class SuccessiveHalving {
 
   // Result of a trial: how many jobs were started, how many succeeded, and the wall time.
   void report(const ExecConfig& cfg, size_t launched, size_t succeeded, double wall_s);
+
+  // Shapes skipped without being measured, because their ceiling was too low.
+  size_t skipped_by_prediction() const { return skipped_; }
 
   // Replace what is known about a candidate with a larger, more trustworthy measurement.
   void replace(const ExecConfig& cfg, size_t succeeded, double wall_s);
@@ -109,6 +127,8 @@ class SuccessiveHalving {
  private:
   void queue_round();
   bool advance();
+  void choose_second();
+  void skip_hopeless();
   static size_t waves_in_round(int round) { return static_cast<size_t>(1) << (round - 1); }
 
   Params params_;
@@ -118,6 +138,12 @@ class SuccessiveHalving {
   size_t used_ = 0;
   int round_ = 1;
   bool done_ = false;
+
+  std::optional<Probe> probe_;
+  bool probe_trusted_ = false;
+  bool second_chosen_ = false;
+  bool first_trial_seen_ = false;
+  size_t skipped_ = 0;
 };
 
 }  // namespace corepilot

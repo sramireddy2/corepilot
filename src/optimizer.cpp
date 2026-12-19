@@ -1,6 +1,7 @@
 #include "optimizer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 
 namespace corepilot {
@@ -15,6 +16,10 @@ Arm make_arm(const ExecConfig& cfg) {
 
 }  // namespace
 
+std::optional<double> rate_ceiling(const Probe& probe, const ExecConfig& cfg) {
+  if (probe.alone_s <= 0 || cfg.threads > probe.cfg.threads) return std::nullopt;
+  return static_cast<double>(std::max(cfg.workers, 1)) / probe.alone_s;
+}
 ShapeSpace shape_space(const Topology& topo) {
   ShapeSpace space;
   const int cap = topo.cpu_budget();
@@ -119,12 +124,51 @@ void SuccessiveHalving::queue_round() {
   for (size_t i = 0; i < arms_.size(); ++i) {
     if (arms_[i].alive) pending_.push_back(i);
   }
-  // Fewest workers first, so memory use per job is known before many run at once.
+  // Fewest workers first, so memory use per job is known before many run at once. Of the
+  // shapes that run one job alone, the one with the most threads goes first when shapes
+  // are to be predicted: it shows the most about how the job scales, and it is the
+  // quickest of them.
+  const bool probing = params_.predict && round_ == 1;
   std::sort(pending_.begin(), pending_.end(), [&](size_t a, size_t b) {
-    return arms_[a].cfg < arms_[b].cfg;
+    const ExecConfig& x = arms_[a].cfg;
+    const ExecConfig& y = arms_[b].cfg;
+    if (probing && x.workers == 1 && y.workers == 1) return x.threads > y.threads;
+    return x < y;
   });
 }
 
+void SuccessiveHalving::choose_second() {
+  // After the probe, the most promising candidate (they come most promising first) runs
+  // next, so that there is a real rate to hold the ceilings of the others against.
+  second_chosen_ = true;
+  size_t best = arms_.size();
+  for (size_t i : pending_) {
+    if (arms_[i].alive && arms_[i].cfg.workers > 1 && i < best) best = i;
+  }
+  if (best == arms_.size()) return;
+  std::erase(pending_, best);
+  pending_.push_front(best);
+}
+
+void SuccessiveHalving::skip_hopeless() {
+  const Arm* leader = nullptr;
+  for (const auto& arm : arms_) {
+    if (arm.alive && arm.jobs > 0 && (!leader || arm.throughput() > leader->throughput())) leader = &arm;
+  }
+  if (!leader) return;
+  for (size_t i : pending_) {
+    Arm& arm = arms_[i];
+    if (!arm.alive || arm.waves > 0) continue;
+    const auto ceiling = rate_ceiling(*probe_, arm.cfg);
+    if (!ceiling || *ceiling >= (1.0 - params_.predict_margin) * leader->throughput()) continue;
+    arm.alive = false;
+    arm.note = std::format("skipped: at most {:.1f} jobs/min ({} at a time, none faster than the {:.2f}s a job took "
+                           "alone), against {:.1f} measured at {}",
+                           *ceiling * 60.0, arm.cfg.workers, probe_->alone_s, leader->throughput() * 60.0,
+                           leader->cfg.str());
+    ++skipped_;
+  }
+}
 bool SuccessiveHalving::advance() {
   std::vector<size_t> alive;
   for (size_t i = 0; i < arms_.size(); ++i) {
@@ -161,6 +205,7 @@ bool SuccessiveHalving::advance() {
 std::optional<Trial> SuccessiveHalving::next() {
   while (!done_) {
     while (!pending_.empty() && !arms_[pending_.front()].alive) pending_.pop_front();
+    if (probe_ && !second_chosen_ && !pending_.empty()) choose_second();
     if (!pending_.empty()) {
       const Arm& arm = arms_[pending_.front()];
       pending_.pop_front();
@@ -178,10 +223,34 @@ void SuccessiveHalving::report(const ExecConfig& cfg, size_t launched, size_t su
     arm.jobs += succeeded;
     arm.wall_s += wall_s;
     ++arm.waves;
+    break;
+  }
+  if (!params_.predict || round_ != 1) return;
+
+  if (!first_trial_seen_) {
+    // Only the very first trial can be the probe: one job, alone, on several threads.
+    first_trial_seen_ = true;
+    if (cfg.workers == 1 && cfg.threads >= 2 && launched == 1 && succeeded == 1 && wall_s > 0) {
+      probe_ = Probe{cfg, wall_s};
+    }
     return;
   }
+  if (!probe_) return;
+  if (!probe_trusted_) {
+    // The ceilings rest on a job alone, with all those threads, being as fast as a job
+    // gets. The first whole, clean wave of several jobs at once checks that: each of its
+    // jobs took about the wave's time, and the probe's job should have been quicker. If it
+    // was not, threads are hurting this job, and nothing is predicted.
+    const bool clean = cfg.workers > 1 && succeeded == static_cast<size_t>(cfg.workers) && launched == succeeded;
+    if (!clean) return;
+    if (probe_->alone_s >= wall_s) {
+      probe_.reset();
+      return;
+    }
+    probe_trusted_ = true;
+  }
+  skip_hopeless();
 }
-
 void SuccessiveHalving::replace(const ExecConfig& cfg, size_t succeeded, double wall_s) {
   for (auto& arm : arms_) {
     if (arm.cfg != cfg) continue;

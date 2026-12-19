@@ -157,6 +157,68 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   std::vector<std::optional<Running>> slots(static_cast<size_t>(cfg.workers));
   size_t next = 0, running = 0, done = 0;
   const double wave_start = monotonic_seconds();
+
+  // Fewer jobs at once while tasks are stalled on memory. Read at most as often as the
+  // governor looks; the first reading only sets its starting point.
+  //
+  // Holding back new jobs is not enough: a wave starts all its jobs together, and jobs
+  // that do not fit keep each other from finishing (eight that fit two at a time were
+  // measured making no progress in ten minutes). So running jobs beyond the limit are
+  // paused, newest first, and continued as the others finish or the limit rises. A paused
+  // job keeps its place and loses nothing; the kernel moves its memory out of the way.
+  const auto paused_count = [&] {
+    return static_cast<size_t>(std::count_if(slots.begin(), slots.end(), [](const auto& s) { return s && s->paused; }));
+  };
+  const auto continue_job = [](Running& r, double now) {
+    signal_child(r.child, SIGCONT);
+    r.paused = false;
+    r.paused_s += now - r.paused_at;
+  };
+  if (!governor_) governor_.emplace(cfg.workers, opts_.pressure);
+  MemoryGovernor& governor = *governor_;
+  governor.begin_wave(cfg.workers);
+  const std::string psi_dir = opts_.pressure_dir.empty() ? pressure_dir() : opts_.pressure_dir;
+  size_t limit = opts_.heed_memory_pressure ? static_cast<size_t>(governor.limit()) : slots.size();
+  double next_pressure_s = 0;
+  const auto heed_pressure = [&] {
+    if (!opts_.heed_memory_pressure) return;
+    const double now = monotonic_seconds();
+    if (now < next_pressure_s) return;
+    next_pressure_s = now + opts_.pressure.interval_s;
+    if (const auto reading = read_memory_reading(psi_dir)) {
+      const int active = static_cast<int>(running - paused_count());
+      limit = static_cast<size_t>(std::max(1, governor.update(now, *reading, active)));
+    }
+  };
+  const auto pause_or_continue = [&] {
+    const double now = monotonic_seconds();
+    const bool stopping = interrupted_ || stats.abandoned;
+    size_t paused = paused_count();
+    while (!stopping && running - paused > limit) {
+      Running* newest = nullptr;
+      for (auto& slot : slots) {
+        if (!slot || slot->paused || slot->kill_at > 0) continue;
+        if (!newest || slot->child.start_s > newest->child.start_s) newest = &*slot;
+      }
+      if (!newest) break;
+      signal_child(newest->child, SIGSTOP);
+      newest->paused = true;
+      newest->paused_at = now;
+      ++paused;
+      ++stats.paused;
+    }
+    while (paused > 0 && (stopping || running - paused < limit)) {
+      Running* oldest = nullptr;
+      for (auto& slot : slots) {
+        if (!slot || !slot->paused) continue;
+        if (!oldest || slot->child.start_s < oldest->child.start_s) oldest = &*slot;
+      }
+      if (!oldest) break;
+      continue_job(*oldest, now);
+      --paused;
+    }
+  };
+  heed_pressure();
   if (opts_.energy) opts_.energy->sample_at(wave_start);
 
   const auto record = [&](JobResult result) {
@@ -170,8 +232,9 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   };
 
   for (;;) {
+    pause_or_continue();
     while (!interrupted_ && !stats.abandoned && !stats.stopped_early && next < job_ids.size() &&
-           running < slots.size()) {
+           running < std::min(slots.size(), limit) && paused_count() == 0) {
       const size_t slot = static_cast<size_t>(
           std::find_if(slots.begin(), slots.end(), [](const auto& s) { return !s.has_value(); }) - slots.begin());
       const size_t job = job_ids[next++];
@@ -203,6 +266,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
         on_signal(slots);
       } else if (tag == kTagTimer) {
         on_tick(slots);
+        heed_pressure();
       } else {
         auto& slot = slots[tag - kTagSlotBase];
         if (!slot) continue;
@@ -246,6 +310,8 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   }
 
   for (size_t i = next; i < job_ids.size(); ++i) stats.unfinished.push_back(job_ids[i]);
+  stats.fewest_at_once = governor.lowest();
+  stats.memory_stall = governor.worst();
   const double wave_end = monotonic_seconds();
   stats.wall_s = wave_end - wave_start;
   if (opts_.energy) {
@@ -271,6 +337,12 @@ void Executor::on_signal(std::vector<std::optional<Running>>& slots) {
     // First signal: pass it on and allow a grace period. A second one kills outright.
     // A closed terminal is passed on as SIGTERM, which jobs are more likely to honour.
     signal_child(slot->child, first ? (sig == SIGHUP ? SIGTERM : sig) : SIGKILL);
+    if (slot->paused) {
+      // A paused job does not see the signal until it is continued.
+      signal_child(slot->child, SIGCONT);
+      slot->paused = false;
+      slot->paused_s += now - slot->paused_at;
+    }
     if (first) slot->kill_at = now + kInterruptGraceS;
   }
 }
@@ -291,7 +363,8 @@ void Executor::on_tick(std::vector<std::optional<Running>>& slots) {
       signal_child(slot->child, SIGKILL);
       slot->kill_at = now + 1.0;
     }
-    if (opts_.timeout_s > 0 && !slot->timed_out && now - slot->child.start_s >= opts_.timeout_s) {
+    if (opts_.timeout_s > 0 && !slot->timed_out && !slot->paused &&
+        now - slot->child.start_s - slot->paused_s >= opts_.timeout_s) {
       slot->timed_out = true;
       signal_child(slot->child, SIGTERM);
       slot->kill_at = now + kTimeoutGraceS;
