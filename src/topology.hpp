@@ -2,6 +2,7 @@
 // Hardware discovery: reads CPU topology, caches and memory from sysfs and procfs.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -79,7 +80,10 @@ struct Topology {
 
   // Limits set on this process's control group (cgroup v2), e.g. by a container runtime.
   double cpu_quota = 0;             // CPUs' worth of time allowed by cpu.max; 0 means no limit
-  uint64_t mem_limit_bytes = 0;     // memory.max; 0 means no limit
+  uint64_t mem_limit_bytes = 0;     // the lowest memory.max or memory.high; 0 means no limit
+  // What the tightest such limit leaves once the group's own anonymous memory (which could
+  // only go to swap) is taken off; nothing if there is no limit.
+  std::optional<uint64_t> cgroup_mem_free_bytes;
   std::string cgroup_path;          // this process's cgroup, empty if unknown
 
   int logical_count() const;   // usable logical CPUs
@@ -91,8 +95,9 @@ struct Topology {
 
   // How many threads can really run at once: the usable CPUs, capped by the cgroup quota.
   int cpu_budget() const;
-  // Memory the jobs may use: physical RAM, capped by the cgroup limit.
-  uint64_t memory_budget_bytes() const;
+  // Memory the jobs can have without anything going to swap: what the kernel calls
+  // available (free, plus what it can drop), or less if a cgroup limit leaves less.
+  uint64_t memory_headroom_bytes() const;
 
   // Stable id for this machine shape, used to key stored profiles.
   std::string signature() const;

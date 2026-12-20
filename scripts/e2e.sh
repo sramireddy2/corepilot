@@ -413,6 +413,30 @@ kill $pump_pid 2>/dev/null; wait $pump_pid 2>/dev/null
 out=$(COREPILOT_PRESSURE_DIR=$P $B sweep --jobs "$W/slow.json" --mode fixed --workers 4 --threads 1 --no-learn --log-dir none 2>&1)
 hasnt "without stalls nothing is lowered" "$out" '^memory pressure:'
 
+echo "== jobs that would not all fit in memory"
+# A systemd scope with a soft memory limit of 400 MB, of which jobs of 150 MB fit two at
+# a time. Only that scope could run short, and with two at a time it does not.
+if out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" info 2>&1); then
+  has "a soft cgroup memory limit is read" "$out" 'limits memory to 400 MiB, [0-9.]+ MiB of it free'
+  printf '{"name": "big-jobs", "jobs": [{"cmd": "%s --mode mem --work 2 --mem-mb 150", "repeat": 48}]}\n' "$PWD/$BURN" > "$W/big.json"
+  out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/big.json" --log-dir none 2>&1); code=$?
+  is "a sweep of jobs too big to run eight at once exits 0" $code 0
+  if [ "$ncpu" -ge 4 ]; then
+    has "shapes that would not fit are dropped once a job's size is known" "$out" 'dropped: needs more than 85% of the [0-9.]+ MiB that was free, at [0-9.]+ MiB per job'
+    has "and a shape that fits is chosen" "$out" '^selected [12]x[0-9]+:'
+  fi
+  hasnt "so nothing is stalled waiting for memory" "$out" '^memory pressure:'
+  has "and every job runs" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
+  # The same sweep again, told to run eight at once: it remembers how big its jobs were.
+  out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/big.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1)
+  has "a sweep that comes back remembers the size of its jobs" "$out" "^memory: this sweep's jobs used up to [0-9.]+ MiB the last time and [0-9.]+ MiB is free: 2 jobs at once would fit"
+  has "and starts no more at once than fit" "$out" '^memory: the largest job so far used [0-9.]+ MiB .* at most 2 jobs at once'
+  hasnt "so it is not stalled either" "$out" '^memory pressure:'
+  has "and runs every job" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
+else
+  skipped "jobs that would not all fit in memory" "cannot start a systemd user scope here"
+fi
+
 echo "== a machine busy with other work"
 if [ "$ncpu" -ge 4 ]; then
   half=$((ncpu / 2))

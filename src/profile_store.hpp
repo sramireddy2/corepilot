@@ -21,6 +21,7 @@ struct ProfileRecord {
   size_t jobs = 0;       // successful jobs in this measurement
   double wall_s = 0;
   long long unix_time = 0;
+  long max_rss_kb = 0;   // the most memory one of those jobs used; 0 if not recorded
 };
 
 struct ProfileSummary {
@@ -46,6 +47,11 @@ class ProfileStore {
   // Measurements for one workload on one machine, combined per configuration.
   std::vector<ProfileSummary> summarize(const std::string& kind, const std::string& workload,
                                         const std::string& machine) const;
+
+  // The most memory a job of this workload used in its last few measurements, on any
+  // machine; 0 if none recorded it. Lets a sweep that comes back start no more jobs at
+  // once than fit, before it has run one.
+  long recent_job_kb(const std::string& kind, const std::string& workload) const;
 
   const std::string& path() const { return path_; }
 

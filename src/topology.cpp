@@ -304,11 +304,32 @@ void read_cgroup(const TopologyRoots& roots, Topology& t) {
         }
       }
     }
-    if (const auto text = read_text(dir + "/memory.max")) {
-      if (const auto bytes = parse_int(trim(*text)); bytes && *bytes > 0) {
-        const auto limit = static_cast<uint64_t>(*bytes);
-        if (t.mem_limit_bytes == 0 || limit < t.mem_limit_bytes) t.mem_limit_bytes = limit;
+    // memory.max is the hard limit; memory.high is where the kernel starts taking memory
+    // back from the group, which for jobs means swapping. Either is "max" when unset.
+    uint64_t limit = 0;
+    for (const char* file : {"/memory.max", "/memory.high"}) {
+      if (const auto text = read_text(dir + file)) {
+        if (const auto bytes = parse_int(trim(*text)); bytes && *bytes > 0) {
+          const auto value = static_cast<uint64_t>(*bytes);
+          if (limit == 0 || value < limit) limit = value;
+        }
       }
+    }
+    if (limit > 0) {
+      if (t.mem_limit_bytes == 0 || limit < t.mem_limit_bytes) t.mem_limit_bytes = limit;
+      // Of what the group holds, files can be dropped; anonymous memory cannot.
+      uint64_t anon = 0;
+      if (const auto stat = read_text(dir + "/memory.stat")) {
+        for (const auto& line : split(*stat, '\n')) {
+          const auto parts = split(trim(line), ' ');
+          if (parts.size() == 2 && parts[0] == "anon") {
+            if (const auto bytes = parse_int(parts[1]); bytes && *bytes > 0) anon = static_cast<uint64_t>(*bytes);
+            break;
+          }
+        }
+      }
+      const uint64_t free_bytes = limit > anon ? limit - anon : 0;
+      if (!t.cgroup_mem_free_bytes || free_bytes < *t.cgroup_mem_free_bytes) t.cgroup_mem_free_bytes = free_bytes;
     }
     if (rel == "/" || rel.empty()) break;
     const auto slash = rel.rfind('/');
@@ -559,9 +580,10 @@ int Topology::cpu_budget() const {
   return std::clamp(static_cast<int>(std::ceil(cpu_quota - 1e-9)), 1, logical);
 }
 
-uint64_t Topology::memory_budget_bytes() const {
-  if (mem_limit_bytes > 0 && (mem_total_bytes == 0 || mem_limit_bytes < mem_total_bytes)) return mem_limit_bytes;
-  return mem_total_bytes;
+uint64_t Topology::memory_headroom_bytes() const {
+  const uint64_t machine = mem_available_bytes > 0 ? mem_available_bytes : mem_total_bytes;
+  if (cgroup_mem_free_bytes && (machine == 0 || *cgroup_mem_free_bytes < machine)) return *cgroup_mem_free_bytes;
+  return machine;
 }
 
 std::string Topology::signature() const {
@@ -635,7 +657,8 @@ std::string describe(const Topology& t) {
   row("Memory", std::format("{} total, {} available", human_bytes(t.mem_total_bytes),
                             human_bytes(t.mem_available_bytes)));
   if (t.mem_limit_bytes > 0) {
-    row("", std::format("cgroup {} limits memory to {}", t.cgroup_path, human_bytes(t.mem_limit_bytes)));
+    row("", std::format("cgroup {} limits memory to {}, {} of it free", t.cgroup_path, human_bytes(t.mem_limit_bytes),
+                        human_bytes(t.cgroup_mem_free_bytes.value_or(t.mem_limit_bytes))));
   }
   if (t.virtualized) {
     row("Note", "running under a hypervisor: core types, SMT pairs and cache sharing may be");

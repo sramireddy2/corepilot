@@ -95,6 +95,29 @@ passes the signal to every running job's process group, waits three seconds, the
 what is left. (If corepilot itself is killed with SIGKILL, each job's main process dies
 with it, but processes that job had forked can survive; cgroups will close that gap.)
 
+**Fitting in memory.** Before any job runs, CorePilot notes how much memory is free: what
+the kernel reports as available, or less if a cgroup's limit (`memory.max`, or the soft
+`memory.high`) leaves less once the group's own anonymous memory is taken off. As soon as
+one job has finished, its peak memory is known, and from then on no more jobs are started
+at once than fit in 85% of what was free:
+
+```
+memory: the largest job so far used 304.1 MiB and 799.8 MiB was free when the sweep started: at most 2 jobs at once from here on (--no-pressure keeps them)
+```
+
+The size is stored with the sweep's measurements, so a sweep that comes back (same
+`name`) starts from it and never runs more at once than fit, even in fixed mode:
+
+```
+memory: this sweep's jobs used up to 304.1 MiB the last time and 799.8 MiB is free: 2 jobs at once would fit
+```
+
+An adaptive sweep learns it from its first trial, which is a single job, and drops the
+shapes that would not fit before trying them. What is left blind is the first wave of a
+sweep seen for the first time that explores nothing (fixed mode, or too few jobs to
+compare shapes): there the next paragraph is the safety net. Jobs already running are
+never paused on this estimate, only on real pressure.
+
 **Running short of memory.** Jobs that do not fit in memory together get next to nothing
 done: the kernel spends its time moving their pages to swap and back. While a wave runs,
 CorePilot reads the kernel's pressure files (`/proc/pressure`, Linux 4.20 and newer) every
@@ -138,8 +161,8 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
    dropped, the survivors run twice as many, until one is left or 35% of the jobs have
    been used (`--max-explore`). The first trial is a single job with the machine to
    itself, on as many threads as any candidate gives a job, so memory per job is known
-   before many jobs run at once; shapes that would not fit in 85% of RAM (or of the
-   cgroup memory limit) are dropped.
+   before many jobs run at once; shapes that would not fit in 85% of the memory that was
+   free (see *Fitting in memory* above) are dropped.
 3. **Skipping shapes that cannot catch up.** That first job also sets a ceiling for the
    other shapes: jobs run several at once will not each be faster than one was alone, so
    `W` jobs at a time finish at most `W` jobs in the time that one took. The most
@@ -174,8 +197,9 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
    finished, their rate is compared with the runner-up's; if the chosen shape is clearly
    behind, CorePilot stops starting jobs at that shape and moves the rest to the rival.
 8. **Memory.** Every measurement is appended to a profile store. The next sweep with the
-   same name on the same machine re-checks only the three best shapes it has seen. The
-   pinning check is not remembered; it is made again each time.
+   same name on the same machine re-checks only the three best shapes it has seen, and
+   starts from the memory its jobs used. The pinning check is not remembered; it is made
+   again each time.
 
 Jobs finished while exploring are real results. The cost of exploring is the time spent
 at slower shapes, plus any trial that was abandoned and re-run.
@@ -585,6 +609,21 @@ only that scope swaps.
 | Limit, 8 at once | 61 s, 43 s |
 | Limit, adaptive (too few jobs to compare shapes, so `8x1`) | 45 s |
 
+The same jobs once CorePilot also went by the size of a finished job, 48 or 24 of them:
+
+| | Time |
+|---|---|
+| Limit, adaptive, 48 jobs: learns the size from its first job, drops `8x1` and `4x2` untried, runs `2x4` | 16.9 s, nothing stalled |
+| Limit, fixed 2 at once, 48 jobs | 34.3 s |
+| Limit, fixed 8 at once, 48 jobs, first time (starts blind, recovers, then two at once) | 70 s |
+| Limit, fixed 8 at once, 24 jobs, first time | 66 s |
+| The same sweep again (it remembers the size and starts two at once) | 28.4 s, nothing stalled |
+| Limit, fixed 2 at once, 24 jobs | 21.0 s |
+
+So the cost of starting too many is avoided wherever a job's size is known before many
+start: in any sweep that explores, and in any sweep that has run before. It is still paid
+once by a first-time sweep at a fixed shape. The rest of this section is about that case.
+
 Left alone, the eight jobs keep each other from finishing. With the limit lowered and the
 running jobs paused, everything finishes, at three to five times the cost of having
 known the right number: within the first second the eight jobs push 1.4 GB out to swap,
@@ -615,7 +654,9 @@ systemd user scope), the JSON report, warm starts, joblib nesting, each runtime 
 it was given, the energy of a sweep, that jobs are left unpinned beside busy loops on half
 the CPUs, that a shape which cannot catch up is skipped, that a sweep runs fewer jobs at
 once and pauses running ones while a stand-in for the kernel's pressure files reports
-stalls on memory, failures, timeouts, and that Ctrl-C leaves no process
+stalls on memory, that inside a memory-limited systemd scope shapes too big to fit are
+dropped and a sweep that comes back starts no more jobs at once than fit, failures,
+timeouts, and that Ctrl-C leaves no process
 behind. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
 names a Python that can import TensorFlow, which usually needs an environment of its own;
 `RSCRIPT`, `JULIA`, `JAVA` and `CARGO` say where those are when they are not on `PATH`.
@@ -685,6 +726,7 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Process control | fork/exec, process groups, pidfd + epoll, signalfd, timerfd, affinity, timeouts |
 | Adaptive sweep, grid, fixed | Works |
 | Skipping shapes that cannot catch up | Works, and saves little here: see [Measured on this machine](#measured-on-this-machine) |
+| No more jobs at once than fit in free memory | Works from the first finished job on, and from the start for a sweep that has run before or that explores; tested with real jobs inside a memory-limited systemd scope. A first-time sweep at a fixed shape still starts blind |
 | Fewer jobs at once under memory pressure | Works on a kernel with pressure stall information; tested with real jobs made to swap inside a memory-limited systemd scope (see [Measured on this machine](#measured-on-this-machine)), and in the suites against stand-in pressure files. **Not tested** with the whole machine short of memory, nor with jobs that react badly to being paused |
 | Per-command thread learning (`run`) | Works |
 | Profile store | Tab-separated log in `~/.local/share/corepilot/profiles.tsv` |

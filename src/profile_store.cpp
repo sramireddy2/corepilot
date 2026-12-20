@@ -38,8 +38,21 @@ void ProfileStore::append(const ProfileRecord& r) const {
   std::filesystem::create_directories(dir_, ec);
   std::ofstream out(path_, std::ios::app);
   if (!out) throw Error("cannot write profile store '" + path_ + "'");
-  out << std::format("{}\t{}\t{}\t{}\t{}\t{}\t{:.6f}\t{}\n", clean(r.kind), clean(r.workload), clean(r.machine),
-                     r.cfg.workers, r.cfg.threads, r.jobs, r.wall_s, r.unix_time);
+  out << std::format("{}\t{}\t{}\t{}\t{}\t{}\t{:.6f}\t{}\t{}\n", clean(r.kind), clean(r.workload), clean(r.machine),
+                     r.cfg.workers, r.cfg.threads, r.jobs, r.wall_s, r.unix_time, std::max(r.max_rss_kb, 0L));
+}
+
+long ProfileStore::recent_job_kb(const std::string& kind, const std::string& workload) const {
+  const std::string wanted = clean(workload);
+  const auto records = all();
+  long largest = 0;
+  int seen = 0;
+  for (auto it = records.rbegin(); it != records.rend() && seen < 8; ++it) {
+    if (it->kind != kind || it->workload != wanted || it->max_rss_kb <= 0) continue;
+    largest = std::max(largest, it->max_rss_kb);
+    ++seen;
+  }
+  return largest;
 }
 
 std::vector<ProfileRecord> ProfileStore::all() const {
@@ -47,7 +60,8 @@ std::vector<ProfileRecord> ProfileStore::all() const {
   std::ifstream in(path_);
   for (std::string line; std::getline(in, line);) {
     const auto f = split(line, '\t');
-    if (f.size() != 8) continue;  // skip anything damaged
+    // Eight fields, or nine since the job's memory is recorded. Skip anything damaged.
+    if (f.size() != 8 && f.size() != 9) continue;
     const auto workers = parse_int(f[3]), threads = parse_int(f[4]), jobs = parse_int(f[5]), when = parse_int(f[7]);
     const auto wall = parse_double(f[6]);
     if (!workers || !threads || !jobs || !wall || !when || *workers < 1 || *threads < 1 || *jobs < 0) continue;
@@ -59,6 +73,9 @@ std::vector<ProfileRecord> ProfileStore::all() const {
     r.jobs = static_cast<size_t>(*jobs);
     r.wall_s = *wall;
     r.unix_time = *when;
+    if (f.size() == 9) {
+      if (const auto rss = parse_int(f[8]); rss && *rss > 0) r.max_rss_kb = static_cast<long>(*rss);
+    }
     out.push_back(std::move(r));
   }
   return out;

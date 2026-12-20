@@ -83,9 +83,11 @@ sweep options:
   --max-explore FRAC      share of the jobs that may be used to explore (default 0.35)
   --no-predict            measure every candidate shape; by default, a shape is skipped when
                           even jobs as fast as one running alone could not catch up
-  --no-pressure           keep the number of jobs at once even while the kernel reports
-                          tasks stalled waiting for memory; by default it is lowered,
-                          and running jobs beyond it are paused until there is room
+  --no-pressure           keep the number of jobs at once whatever memory they need; by
+                          default no more are started than fit in the memory that was
+                          free, going by the jobs finished so far, and while the kernel
+                          reports tasks stalled waiting for memory the number is
+                          lowered and running jobs beyond it are paused
   --patience K            abandon a trial once it is K times slower than the best shape
                           so far; its unfinished jobs are run again later (default 3,
                           0 never abandons)
@@ -862,6 +864,29 @@ int cmd_sweep(Args& args) {
   eopts.log_dir = o.log_dir;
   eopts.perf = o.perf;
   eopts.heed_memory_pressure = o.pressure;
+  // What was free before any job ran. Once a job's size is known, no more are started at
+  // once than fit in it; the search drops shapes that would not fit whatever the flag says.
+  const uint64_t mem_free_kb = topo.memory_headroom_bytes() / 1024;
+  eopts.memory_free_kb = mem_free_kb;
+  eopts.fit_to_memory = o.pressure;
+  int announced_fit = 0;
+  // A sweep that has run before starts from the size its jobs had then.
+  const long remembered_kb = o.explore ? 0 : store.recent_job_kb("sweep", jobs.name);
+  eopts.expected_job_kb = remembered_kb;
+  if (const int fits = jobs_that_fit(mem_free_kb, remembered_kb); fits > 0) {
+    int most = 0;
+    for (const auto& arm : search.arms()) most = std::max(most, arm.cfg.workers);
+    if (fits < most) {
+      std::cout << std::format("memory: this sweep's jobs used up to {} the last time and {} is free: {} job{} at once "
+                               "would fit\n",
+                               human_bytes(static_cast<uint64_t>(remembered_kb) * 1024), human_bytes(mem_free_kb * 1024),
+                               fits, fits == 1 ? "" : "s");
+      search.prune_workers_above(fits, std::format("dropped: needs more than 85% of the {} that is free, at {} per "
+                                                   "job the last time",
+                                                   human_bytes(mem_free_kb * 1024),
+                                                   human_bytes(static_cast<uint64_t>(remembered_kb) * 1024)));
+    }
+  }
   EnergyMeter meter = EnergyMeter::open();
   if (meter.available()) eopts.energy = &meter;
   ShapeEnergy shape_energy;
@@ -875,7 +900,6 @@ int cmd_sweep(Args& args) {
   const double start = monotonic_seconds();
   const PressureTotals pressure_start = read_pressure_totals();
   meter.sample_at(start);
-  const uint64_t mem_total_kb = topo.memory_budget_bytes() / 1024;
 
   const auto run = [&](ExecConfig cfg, size_t count, const std::string& phase, const WaveOptions& wave) {
     count = std::min(count, pending.size());
@@ -906,9 +930,16 @@ int cmd_sweep(Args& args) {
                                  std::format("dropped: memory pressure with more than {} job{} at once",
                                              s.fewest_at_once, s.fewest_at_once == 1 ? "" : "s"));
     }
+    if (s.memory_fit > 0 && s.memory_fit != announced_fit) {
+      announced_fit = s.memory_fit;
+      std::cout << std::format("memory: the largest job so far used {} and {} was free when the sweep started: at most "
+                               "{} job{} at once from here on (--no-pressure keeps them)\n",
+                               human_bytes(static_cast<uint64_t>(exec.largest_job_kb()) * 1024),
+                               human_bytes(mem_free_kb * 1024), s.memory_fit, s.memory_fit == 1 ? "" : "s");
+    }
     if (o.learn && s.succeeded > 0 && !exec.interrupted()) {
       store.append(ProfileRecord{"sweep", jobs.name, machine, cfg, s.succeeded, s.wall_s,
-                                 static_cast<long long>(std::time(nullptr))});
+                                 static_cast<long long>(std::time(nullptr)), s.max_rss_kb});
     }
     // Nothing has worked yet after several attempts: the command itself is probably broken.
     if (succeeded == 0 && failed >= std::min<size_t>(3, n)) aborted = true;
@@ -933,13 +964,13 @@ int cmd_sweep(Args& args) {
     } else {
       best_rate = std::max(best_rate, s.throughput());
     }
-    if (s.max_rss_kb > 0 && mem_total_kb > 0) {
-      // Keep the jobs running at once inside 85% of RAM, judged by the largest job so far.
-      const auto fits = static_cast<int>(
-          std::min<uint64_t>(mem_total_kb * 85 / 100 / static_cast<uint64_t>(s.max_rss_kb), 1'000'000));
-      search.prune_workers_above(std::max(fits, 1),
-                                 std::format("dropped: needs more than 85% of the memory available at {} per job",
-                                             human_bytes(static_cast<uint64_t>(s.max_rss_kb) * 1024)));
+    if (const int fits = exec.memory_fit(); fits > 0) {
+      // Keep the jobs running at once inside 85% of the memory that was free, judged by
+      // the largest job so far.
+      search.prune_workers_above(fits,
+                                 std::format("dropped: needs more than 85% of the {} that was free, at {} per job",
+                                             human_bytes(mem_free_kb * 1024),
+                                             human_bytes(static_cast<uint64_t>(exec.largest_job_kb()) * 1024)));
     }
   }
 
@@ -967,8 +998,10 @@ int cmd_sweep(Args& args) {
       exec.set_pin(PinMode::Off);
       const WaveStats loose = run(selected, each, "unpinned", wave);
       exec.set_pin(PinMode::Auto);
+      // (A wave held up by memory pressure says nothing about pinning.)
       const auto clean = [&](const WaveStats& s) {
-        return !s.abandoned && s.failed == 0 && s.succeeded == each && !aborted && !exec.interrupted();
+        return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 && !aborted &&
+               !exec.interrupted();
       };
       if (clean(loose)) {
         const WaveStats held = run(selected, each, "pinned", wave);

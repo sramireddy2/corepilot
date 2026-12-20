@@ -795,7 +795,24 @@ TEST(topology_reads_cgroup_limits) {
   CHECK(t.cgroup_path == "/user.slice/job");
   CHECK(std::fabs(t.cpu_quota - 3.0) < 1e-9);
   CHECK(t.cpu_budget() == 3);
-  CHECK(t.memory_budget_bytes() == 8589934592ull);
+  // The limit (8 GiB) leaves more than the machine has available (8000000 kB): the
+  // machine decides.
+  CHECK(t.mem_limit_bytes == 8589934592ull);
+  CHECK(t.cgroup_mem_free_bytes && *t.cgroup_mem_free_bytes == 8589934592ull);
+  CHECK(t.memory_headroom_bytes() == 8000000ull * 1024);
+  // A soft limit on the parent is a limit too, and what the group already holds in
+  // anonymous memory is not free; its file pages are.
+  m.dir.write("sys/fs/cgroup/user.slice/memory.high", "2147483648");
+  m.dir.write("sys/fs/cgroup/user.slice/memory.max", "max");
+  m.dir.write("sys/fs/cgroup/user.slice/job/memory.high", "max");
+  m.dir.write("sys/fs/cgroup/user.slice/memory.stat", "anon 536870912\nfile 1000000000\nkernel 4096\n");
+  const Topology soft = m.discover();
+  CHECK(soft.mem_limit_bytes == 2147483648ull);
+  CHECK(soft.cgroup_mem_free_bytes && *soft.cgroup_mem_free_bytes == 1610612736ull);
+  CHECK(soft.memory_headroom_bytes() == 1610612736ull);
+  // A group holding more than its limit has nothing free.
+  m.dir.write("sys/fs/cgroup/user.slice/memory.stat", "anon 4294967296\n");
+  CHECK(m.discover().memory_headroom_bytes() == 0);
   CHECK(t.signature() != unlimited);
   const ShapeSpace space = shape_space(t);
   CHECK(space.budgets.front().threads == 3);
@@ -809,7 +826,8 @@ TEST(topology_reads_cgroup_limits) {
   c.dir.write("sys/fs/cgroup/memory.max", "max");
   const Topology ct = c.discover();
   CHECK(ct.cpu_budget() == 2);
-  CHECK(ct.memory_budget_bytes() == ct.mem_total_bytes);
+  CHECK(!ct.cgroup_mem_free_bytes);
+  CHECK(ct.memory_headroom_bytes() == 8000000ull * 1024);  // no limit: what the machine has available
 }
 
 // ------------------------------------------------------------------ placement
@@ -1242,6 +1260,24 @@ TEST(profile_store_round_trip) {
   CHECK(std::fabs(sums[1].throughput() - 0.4) < 1e-9);
   CHECK(store.summarize("run", "cmd", "m1").size() == 1);
   CHECK(store.summarize("run", "unknown", "m1").empty());
+
+  // The memory a job used is recorded too, and the most recent sizes are what counts.
+  CHECK(store.recent_job_kb("sweep", "my\tworkload") == 0);  // none of the above recorded it
+  store.append({"sweep", "my\tworkload", "m1", {8, 1}, 8, 10.0, 105, 300'000});
+  store.append({"sweep", "my\tworkload", "m2", {2, 4}, 2, 10.0, 106, 310'000});
+  store.append({"sweep", "other", "m1", {2, 4}, 2, 10.0, 107, 999'000});
+  CHECK(store.all().size() == 8 && store.all()[5].max_rss_kb == 300'000 && store.all()[0].max_rss_kb == 0);
+  CHECK(store.recent_job_kb("sweep", "my\tworkload") == 310'000);
+  CHECK(store.recent_job_kb("run", "my\tworkload") == 0);
+  for (int i = 0; i < 8; ++i) store.append({"sweep", "my\tworkload", "m1", {8, 1}, 8, 10.0, 110 + i, 200'000});
+  CHECK(store.recent_job_kb("sweep", "my\tworkload") == 200'000);  // the jobs got smaller since
+  // A store written before memory was recorded still reads.
+  {
+    std::ofstream old(store.path(), std::ios::app);
+    old << "sweep\tolder\tm1\t4\t2\t4\t10.000000\t90\n";
+  }
+  CHECK(store.all().size() == 17 && store.all().back().workload == "older" && store.all().back().max_rss_kb == 0);
+  CHECK(store.summarize("sweep", "older", "m1").size() == 1);
 }
 
 // ------------------------------------------------------------------ energy
@@ -1569,6 +1605,66 @@ TEST(executor_abandons_slow_waves) {
   CHECK(s.unfinished.size() == 4);
   CHECK(exec.results().size() == 1);
   CHECK(!exec.interrupted());
+}
+
+TEST(jobs_that_fit_in_memory) {
+  CHECK(jobs_that_fit(0, 300) == 0);     // free memory unknown
+  CHECK(jobs_that_fit(1000, 0) == 0);    // no job has finished yet
+  CHECK(jobs_that_fit(1000, 300) == 2);  // 850 of the 1000 may be used
+  CHECK(jobs_that_fit(1000, 425) == 2);
+  CHECK(jobs_that_fit(1000, 426) == 1);
+  CHECK(jobs_that_fit(1000, 5000) == 1); // never none
+  CHECK(jobs_that_fit(800 * 1024, 300 * 1024) == 2);
+}
+
+TEST(executor_starts_no_more_jobs_than_fit) {
+  const Topology topo = discover_topology();
+  const JobSet jobs = sleep_jobs(6, "sleep 0.2");
+  const auto ids = all_ids(jobs);
+  ExecOptions opts;
+  opts.progress = false;
+  opts.heed_memory_pressure = false;
+  opts.memory_free_kb = 1;  // room for one job, whatever its size
+  {
+    // Three start together, nothing being known. Once one has finished its size is, and
+    // the other three run one at a time: 0.2 s and then three times 0.2 s.
+    Executor exec(topo, jobs, opts);
+    CHECK(exec.memory_fit() == 0);
+    const WaveStats s = exec.run_wave({3, 1}, ids, "test");
+    CHECK(s.succeeded == 6 && s.failed == 0);
+    CHECK(s.memory_fit == 1 && s.paused == 0);
+    CHECK(s.wall_s > 0.75);
+    CHECK(exec.largest_job_kb() > 0 && exec.memory_fit() == 1);
+    // The next wave starts one at a time from its first job.
+    const WaveStats again = exec.run_wave({3, 1}, std::span(ids).first(3), "test");
+    CHECK(again.succeeded == 3 && again.memory_fit == 1 && again.wall_s > 0.55);
+  }
+  {
+    // A size remembered from an earlier sweep stands in until a job has finished here.
+    ExecOptions told = opts;
+    told.expected_job_kb = 50'000;
+    Executor exec(topo, jobs, told);
+    CHECK(exec.memory_fit() == 1);
+    const WaveStats s = exec.run_wave({3, 1}, std::span(ids).first(3), "test");
+    CHECK(s.succeeded == 3 && s.memory_fit == 1 && s.wall_s > 0.55);
+  }
+  {
+    // Told not to, it keeps three at once, though it still knows how many fit.
+    ExecOptions loose = opts;
+    loose.fit_to_memory = false;
+    Executor exec(topo, jobs, loose);
+    const WaveStats s = exec.run_wave({3, 1}, ids, "test");
+    CHECK(s.succeeded == 6 && s.memory_fit == 0);
+    CHECK(exec.memory_fit() == 1);
+  }
+  {
+    // Plenty of room: nothing is held back.
+    ExecOptions roomy = opts;
+    roomy.memory_free_kb = uint64_t{1} << 40;
+    Executor exec(topo, jobs, roomy);
+    const WaveStats s = exec.run_wave({3, 1}, ids, "test");
+    CHECK(s.succeeded == 6 && s.memory_fit == 0);
+  }
 }
 
 TEST(executor_runs_fewer_jobs_under_memory_pressure) {

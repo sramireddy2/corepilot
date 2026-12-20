@@ -32,6 +32,10 @@ enum class PinMode {
 // The CPU sets jobs of this shape would be confined to, after applying the pin mode.
 Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin);
 
+// How many jobs fit in `free_kb` of memory at once, going by the largest job seen, with
+// 15% kept back because the next job may be larger. At least one; 0 if either is unknown.
+int jobs_that_fit(uint64_t free_kb, long largest_job_kb);
+
 // The environment a job runs with: the job file's own variables, then the thread counts
 // and runtime policies for this shape.
 std::vector<std::pair<std::string, std::string>> job_environment(const JobSet& jobs, const AppReport& apps,
@@ -50,6 +54,15 @@ struct ExecOptions {
   bool heed_memory_pressure = true;
   std::string pressure_dir;
   MemoryGovernor::Params pressure;
+  // Memory the jobs can have without swapping (Topology::memory_headroom_bytes, read
+  // before any job runs); 0 if unknown. Once a job has finished and its size is known, no
+  // more jobs are started at once than fit, unless `fit_to_memory` is off. Jobs already
+  // running are left alone: only real pressure pauses a job.
+  uint64_t memory_free_kb = 0;
+  bool fit_to_memory = true;
+  // What a job of this sweep used the last time it ran, if that is remembered: stands in
+  // for a job's size until one has finished here.
+  long expected_job_kb = 0;
 };
 
 struct JobResult {
@@ -79,6 +92,7 @@ struct WaveStats {
   double energy_j = -1;             // energy used during the wave; negative if not measured
   int fewest_at_once = 0;           // lowest limit on jobs at once set for memory pressure; 0 if never lowered
   int paused = 0;                   // times a running job was paused to get down to that limit
+  int memory_fit = 0;               // jobs at once that fit in memory, if that held this wave back; else 0
   double memory_stall = 0;          // largest share of an interval with tasks stalled on memory
 
   size_t completed() const { return succeeded + failed; }
@@ -110,6 +124,13 @@ class Executor {
 
   // How later waves place their jobs.
   void set_pin(PinMode pin) { opts_.pin = pin; }
+
+  // The most memory any job so far has used, and how many such jobs fit at once (0 while
+  // no job has finished or the free memory is unknown).
+  long largest_job_kb() const { return largest_job_kb_; }
+  int memory_fit() const {
+    return jobs_that_fit(opts_.memory_free_kb, largest_job_kb_ > 0 ? largest_job_kb_ : opts_.expected_job_kb);
+  }
 
   bool interrupted() const { return interrupted_; }
   const std::vector<JobResult>& results() const { return results_; }
@@ -147,6 +168,7 @@ class Executor {
   bool status_shown_ = false;
   double last_energy_sample_s_ = 0;
   std::optional<MemoryGovernor> governor_;  // one for all waves: a lowered limit carries over
+  long largest_job_kb_ = 0;
 };
 
 }  // namespace corepilot

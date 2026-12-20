@@ -97,6 +97,12 @@ Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin) {
   return p;
 }
 
+int jobs_that_fit(uint64_t free_kb, long largest_job_kb) {
+  if (free_kb == 0 || largest_job_kb <= 0) return 0;
+  const uint64_t fit = free_kb * 85 / 100 / static_cast<uint64_t>(largest_job_kb);
+  return static_cast<int>(std::clamp<uint64_t>(fit, 1, 1'000'000));
+}
+
 std::vector<std::pair<std::string, std::string>> job_environment(const JobSet& jobs, const AppReport& apps,
                                                                  const EnvContext& ctx) {
   std::vector<std::pair<std::string, std::string>> env = jobs.env;
@@ -190,6 +196,18 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       limit = static_cast<size_t>(std::max(1, governor.update(now, *reading, active)));
     }
   };
+  // What may be started or continued: the pressure limit, and no more than fit in memory
+  // going by the jobs finished so far. The second never pauses a job by itself.
+  const auto room = [&] {
+    size_t at_once = std::min(slots.size(), limit);
+    if (opts_.fit_to_memory) {
+      if (const int fit = memory_fit(); fit > 0 && static_cast<size_t>(fit) < at_once) {
+        at_once = static_cast<size_t>(fit);
+        if (fit < cfg.workers) stats.memory_fit = stats.memory_fit > 0 ? std::min(stats.memory_fit, fit) : fit;
+      }
+    }
+    return at_once;
+  };
   const auto pause_or_continue = [&] {
     const double now = monotonic_seconds();
     const bool stopping = interrupted_ || stats.abandoned;
@@ -207,7 +225,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       ++paused;
       ++stats.paused;
     }
-    while (paused > 0 && (stopping || running - paused < limit)) {
+    while (paused > 0 && (stopping || running - paused < room())) {
       Running* oldest = nullptr;
       for (auto& slot : slots) {
         if (!slot || !slot->paused) continue;
@@ -226,6 +244,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     else ++stats.failed;
     stats.cpu_s += result.status.user_s + result.status.sys_s;
     stats.max_rss_kb = std::max(stats.max_rss_kb, result.status.max_rss_kb);
+    largest_job_kb_ = std::max(largest_job_kb_, result.status.max_rss_kb);
     stats.perf += result.status.perf;
     results_.push_back(std::move(result));
     ++done;
@@ -234,7 +253,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   for (;;) {
     pause_or_continue();
     while (!interrupted_ && !stats.abandoned && !stats.stopped_early && next < job_ids.size() &&
-           running < std::min(slots.size(), limit) && paused_count() == 0) {
+           running < room() && paused_count() == 0) {
       const size_t slot = static_cast<size_t>(
           std::find_if(slots.begin(), slots.end(), [](const auto& s) { return !s.has_value(); }) - slots.begin());
       const size_t job = job_ids[next++];
