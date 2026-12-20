@@ -15,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <map>
@@ -23,8 +24,10 @@
 #include <vector>
 
 #include <poll.h>
+#include <unistd.h>
 
 #include "apps.hpp"
+#include "cgroup.hpp"
 #include "energy.hpp"
 #include "executor.hpp"
 #include "jobs.hpp"
@@ -44,6 +47,8 @@ using namespace corepilot;
 namespace {
 
 constexpr const char* kVersion = "0.3.0";
+
+std::vector<std::string> g_command_line;  // as given, for starting again inside a systemd scope
 
 constexpr const char* kUsage = R"(corepilot - hardware-aware workload runner
 
@@ -88,6 +93,10 @@ sweep options:
                           free, going by the jobs finished so far, and while the kernel
                           reports tasks stalled waiting for memory the number is
                           lowered and running jobs beyond it are paused
+  --no-cgroup             do not give the jobs control groups of their own; by default,
+                          where systemd lets a user have them, each job runs in one: it
+                          is paused by freezing it, stopped together with everything it
+                          started, and memory pressure is read for the jobs alone
   --patience K            abandon a trial once it is K times slower than the best shape
                           so far; its unfinished jobs are run again later (default 3,
                           0 never abandons)
@@ -365,6 +374,20 @@ int cmd_info(Args& args) {
         std::cout << std::format("{:<10} not reported by this kernel: a sweep cannot tell when its jobs run short "
                                  "of memory\n", "Pressure");
       }
+      const std::string group = own_cgroup_path();
+      const std::string group_dir = "/sys/fs/cgroup" + (group == "/" ? std::string() : group);
+      const char* groups =
+          group.empty()                    ? "not used: this system has no unified control group tree"
+          : cgroup_is_delegated(group_dir) ? "a sweep gives each job a control group of its own"
+          : may_move_to_scope(group) && can_start_scope()
+              ? "a sweep starts itself inside a systemd scope and gives each job a control group of its own"
+          : cgroup_is_plain_session(group) && !user_lingers()
+              ? "not used by sweeps here: a sweep moved to the user's systemd would be stopped at logout. "
+                "`loginctl enable-linger` changes that; so does starting one with systemd-run --user --scope "
+                "-p Delegate=yes corepilot ..."
+              : "not used by sweeps here: this control group is not ours to divide (systemd-run --user --scope "
+                "-p Delegate=yes corepilot ... would make one that is)";
+      std::cout << std::format("{:<10} {}\n", "Cgroups", groups);
     }
   }
 
@@ -606,7 +629,44 @@ struct SweepOptions {
   PinMode pin = PinMode::Auto;
   double timeout_s = 0, explore_fraction = 0.35, patience = 3.0;
   bool explore = false, dry_run = false, learn = true, perf = true, predict = true, pressure = true;
+  bool cgroup = true;
 };
+
+// Whether the group at `dir` is ours to divide: delegated by systemd, or the scope we just
+// started ourselves in.
+bool cgroup_is_ours(const std::string& dir, bool scoped) {
+  return cgroup_is_delegated(dir) || (scoped && access((dir + "/cgroup.procs").c_str(), W_OK) == 0);
+}
+
+// Control groups of the sweep's own, where they can be had (see cgroup.hpp). In a group
+// that is ours to divide they are made on the spot. From a plain login session corepilot
+// starts itself again inside a delegated scope of the user's systemd, and this function
+// does not return; the new start finds itself in that scope. (Not where that would have a
+// sweep stopped at logout: see may_move_to_scope.)
+std::unique_ptr<SweepCgroup> sweep_cgroup() {
+  const bool scoped = std::getenv("COREPILOT_SCOPED") != nullptr;
+  unsetenv("COREPILOT_SCOPED");  // a note to ourselves, not for the jobs
+  const std::string path = own_cgroup_path();
+  if (path.empty()) return nullptr;
+  const std::string dir = "/sys/fs/cgroup" + (path == "/" ? std::string() : path);
+  if (cgroup_is_ours(dir, scoped)) return SweepCgroup::create(dir);
+  if (scoped || g_command_line.empty() || !may_move_to_scope(path) || !can_start_scope()) return nullptr;
+
+  char exe[4096];
+  const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (len <= 0) return nullptr;
+  std::vector<std::string> self = {std::string(exe, static_cast<size_t>(len))};
+  self.insert(self.end(), g_command_line.begin() + 1, g_command_line.end());
+  const std::vector<std::string> command = scope_command(self);
+  std::vector<char*> argv;
+  for (const auto& arg : command) argv.push_back(const_cast<char*>(arg.c_str()));
+  argv.push_back(nullptr);
+  setenv("COREPILOT_SCOPED", "1", 1);
+  std::cout.flush();
+  execvp(argv[0], argv.data());
+  unsetenv("COREPILOT_SCOPED");
+  return nullptr;
+}
 
 SweepOptions parse_sweep(Args& args) {
   SweepOptions o;
@@ -626,6 +686,7 @@ SweepOptions parse_sweep(Args& args) {
     else if (flag == "--explore") o.explore = true;
     else if (flag == "--no-predict") o.predict = false;
     else if (flag == "--no-pressure") o.pressure = false;
+    else if (flag == "--no-cgroup") o.cgroup = false;
     else if (flag == "--dry-run") o.dry_run = true;
     else if (flag == "--no-learn") o.learn = false;
     else if (flag == "--no-perf") o.perf = false;
@@ -751,6 +812,10 @@ void write_report(const std::string& path, const JobSet& jobs, const Topology& t
 
 int cmd_sweep(Args& args) {
   SweepOptions o = parse_sweep(args);
+  // First of all, since it may mean starting again; and declared before the executor, so
+  // that it outlives it.
+  std::unique_ptr<SweepCgroup> cgroup;
+  if (o.cgroup && !o.dry_run) cgroup = sweep_cgroup();
   const Topology topo = load_topology(!o.dry_run);
   JobSet jobs = load_jobs(o.jobs_path);
   if (!o.name.empty()) jobs.name = o.name;
@@ -825,6 +890,10 @@ int cmd_sweep(Args& args) {
   }
   std::cout << workload_text(apps, o.dry_run);
   std::cout << "plan: " << plan << "\n";
+  if (cgroup) {
+    std::cout << "control groups: each job runs in a group of its own, so it is paused and stopped whole, and "
+                 "pressure is read for the jobs alone (--no-cgroup turns this off)\n";
+  }
   if (o.pin == PinMode::Auto) {
     // Measured once, before any job starts; it holds for the whole sweep.
     if (const auto load = other_load(topo); load && load->busy) {
@@ -864,6 +933,7 @@ int cmd_sweep(Args& args) {
   eopts.log_dir = o.log_dir;
   eopts.perf = o.perf;
   eopts.heed_memory_pressure = o.pressure;
+  eopts.cgroup = cgroup.get();
   // What was free before any job ran. Once a job's size is known, no more are started at
   // once than fit in it; the search drops shapes that would not fit whatever the flag says.
   const uint64_t mem_free_kb = topo.memory_headroom_bytes() / 1024;
@@ -898,7 +968,7 @@ int cmd_sweep(Args& args) {
   size_t succeeded = 0, failed = 0;
   bool aborted = false;
   const double start = monotonic_seconds();
-  const PressureTotals pressure_start = read_pressure_totals();
+  const PressureTotals pressure_start = read_pressure_totals(exec.pressure_source());
   meter.sample_at(start);
 
   const auto run = [&](ExecConfig cfg, size_t count, const std::string& phase, const WaveOptions& wave) {
@@ -1087,9 +1157,10 @@ int cmd_sweep(Args& args) {
     std::cout << "energy: " << energy_text(meter, start, finish, succeeded) << "\n";
   }
 
-  // How much of the sweep some task spent stalled, by resource (the whole machine's).
+  // How much of the sweep some task spent stalled, by resource (the jobs' own where they have
+  // control groups, else the whole machine's).
   std::string pressure_json = "null";
-  if (const PressureTotals pressure_end = read_pressure_totals(); pressure_end.any()) {
+  if (const PressureTotals pressure_end = read_pressure_totals(exec.pressure_source()); pressure_end.any()) {
     const auto cpu = stalled_share(pressure_start.cpu_us, pressure_end.cpu_us, total_wall);
     const auto memory = stalled_share(pressure_start.memory_us, pressure_end.memory_us, total_wall);
     const auto io = stalled_share(pressure_start.io_us, pressure_end.io_us, total_wall);
@@ -1259,6 +1330,7 @@ int cmd_profiles(Args& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  g_command_line.assign(argv, argv + argc);
   Args args;
   for (int i = 1; i < argc; ++i) args.v.emplace_back(argv[i]);
   try {

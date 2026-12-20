@@ -1,6 +1,7 @@
 // Unit tests. No framework: each TEST registers itself, CHECK records failures.
 
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1605,6 +1606,137 @@ TEST(executor_abandons_slow_waves) {
   CHECK(s.unfinished.size() == 4);
   CHECK(exec.results().size() == 1);
   CHECK(!exec.interrupted());
+}
+
+TEST(cgroup_paths_and_sources) {
+  // Where a login shell starts, and nowhere else, corepilot may move itself to a scope.
+  CHECK(cgroup_is_plain_session("/init.scope"));
+  CHECK(cgroup_is_plain_session("/user.slice/user-1000.slice/session-3.scope"));
+  CHECK(cgroup_is_plain_session("/user.slice/user-0.slice/session-c12.scope"));
+  CHECK(!cgroup_is_plain_session("/"));
+  CHECK(!cgroup_is_plain_session(""));
+  CHECK(!cgroup_is_plain_session("/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope"));
+  CHECK(!cgroup_is_plain_session("/user.slice/user-1000.slice/session-3.scope/sub"));
+  CHECK(!cgroup_is_plain_session("/user.slice/user-abc.slice/session-3.scope"));
+  CHECK(!cgroup_is_plain_session("/system.slice/slurmstepd.scope/job_12"));
+  CHECK(!cgroup_is_plain_session("/docker/0123456789abcdef"));
+
+  const auto command = scope_command({"/usr/bin/corepilot", "sweep", "--jobs", "a b.json"});
+  CHECK(command.size() == 11 && command[0] == "systemd-run" && command[6] == "--");
+  CHECK(command[5] == "Delegate=yes" && command[7] == "/usr/bin/corepilot" && command[10] == "a b.json");
+
+  // Which unit to ask systemd about, and which systemd.
+  const auto in_user = cgroup_unit("/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope/corepilot-5/jobs");
+  CHECK(in_user && in_user->name == "run-r1.scope" && in_user->of_user_manager);
+  const auto in_system = cgroup_unit("/system.slice/batch.service");
+  CHECK(in_system && in_system->name == "batch.service" && !in_system->of_user_manager);
+  const auto session = cgroup_unit("/user.slice/user-1000.slice/session-3.scope");
+  CHECK(session && session->name == "session-3.scope" && !session->of_user_manager);
+  const auto manager = cgroup_unit("/user.slice/user-1000.slice/user@1000.service/init.scope");
+  CHECK(manager && manager->name == "init.scope" && manager->of_user_manager);
+  CHECK(!cgroup_unit("/docker/0123456789abcdef"));
+  CHECK(!cgroup_unit("/"));
+  CHECK(!cgroup_is_delegated("/sys/fs/cgroup/no-such-group"));
+
+  // A group's own files: its pressure, and the counters that stand in for swap traffic.
+  TempDir tmp;
+  const std::string dir = tmp.path.string();
+  CHECK(!read_memory_reading(cgroup_pressure(dir)));
+  tmp.write("memory.pressure", "some avg10=1.00 avg60=0.00 avg300=0.00 total=700\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+  tmp.write("io.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=900\n");
+  tmp.write("cpu.pressure", "some avg10=0.00 avg60=0.00 avg300=0.00 total=50\n");
+  // Without memory accounting in the group, the machine's counters stand in.
+  CHECK(cgroup_pressure(dir).counters == "/proc/vmstat" && cgroup_pressure(dir).in_key == "pswpin");
+  tmp.write("memory.stat", "anon 4096\nfile 0\npgsteal 12\npgscan 40\nworkingset_refault_anon 5\nworkingset_refault_file 3\n");
+  const PressureSource source = cgroup_pressure(dir);
+  CHECK(source.counters == dir + "/memory.stat");
+  const auto reading = read_memory_reading(source);
+  CHECK(reading && reading->memory_us == 700 && reading->io_us == 900);
+  CHECK(reading && reading->swapins == 5 && reading->swapouts == 12);
+  const PressureTotals totals = read_pressure_totals(source);
+  CHECK(totals.cpu_us && *totals.cpu_us == 50 && totals.memory_us && *totals.memory_us == 700);
+}
+
+// Needs a control group that is ours to divide: run inside
+// `systemd-run --user --scope -p Delegate=yes`, as scripts/e2e.sh does. Elsewhere it says
+// so and checks nothing.
+TEST(cgroup_jobs_are_paused_and_stopped_whole) {
+  const std::string path = own_cgroup_path();
+  const std::string base = "/sys/fs/cgroup" + (path == "/" ? std::string() : path);
+  if (path.empty() || !cgroup_is_delegated(base)) {
+    std::printf("     (not in a delegated control group: nothing checked)\n");
+    return;
+  }
+  const Topology topo = discover_topology();
+  TempDir tmp;
+  std::string sweep_dir;
+  {
+    std::string why;
+    const auto group = SweepCgroup::create(base, &why);
+    CHECK(group != nullptr);
+    if (!group) {
+      std::printf("     %s\n", why.c_str());
+      return;
+    }
+    sweep_dir = group->dir();
+    CHECK(own_cgroup_path() == path + "/" + std::filesystem::path(sweep_dir).filename().string() + "/supervisor");
+    CHECK(std::filesystem::exists(group->jobs_dir() + "/cgroup.kill"));
+
+    ExecOptions opts;
+    opts.progress = false;
+    opts.cgroup = group.get();
+    {
+      // A job that starts a process outside its process group, then outstays its timeout.
+      // Signals to the job's process group would miss that process; killing its control
+      // group does not.
+      const std::string pid_file = (tmp.path / "escaped").string();
+      const JobSet jobs = sleep_jobs(1, "setsid sleep 300 & echo $! > " + pid_file + "; sleep 300");
+      ExecOptions timed = opts;
+      timed.timeout_s = 0.3;
+      Executor exec(topo, jobs, timed);
+      const WaveStats s = exec.run_wave({1, 1}, all_ids(jobs), "test");
+      CHECK(s.failed == 1 && s.succeeded == 0);
+      std::ifstream in(pid_file);
+      long escaped = 0;
+      in >> escaped;
+      CHECK(escaped > 1);
+      bool gone = false;
+      for (int i = 0; i < 50 && !gone; ++i) {
+        gone = escaped > 1 && kill(static_cast<pid_t>(escaped), 0) != 0;
+        if (!gone) usleep(20'000);
+      }
+      CHECK(gone);
+      if (!gone && escaped > 1) kill(static_cast<pid_t>(escaped), SIGKILL);  // ours: do not leave it
+    }
+    {
+      // Paused under (stand-in) memory pressure by freezing, and continued: nothing lost.
+      const std::string psi = (tmp.path / "psi").string();
+      std::filesystem::create_directories(psi);
+      tmp.write("psi/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0");
+      const JobSet jobs = sleep_jobs(
+          8, "printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=%s\\n' $(($(date +%s%N) / 1000)) > " + psi +
+                 "/memory.$$ && mv " + psi + "/memory.$$ " + psi + "/memory; sleep 0.4");
+      ExecOptions pressed = opts;
+      pressed.pressure_dir = psi;
+      pressed.pressure.interval_s = 0.1;
+      Executor exec(topo, jobs, pressed);
+      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 8 && s.failed == 0);
+      CHECK(s.paused >= 1 && s.fewest_at_once >= 1 && s.fewest_at_once <= 3);
+    }
+    {
+      // With no stand-in, pressure is read from the jobs' own group.
+      const JobSet jobs = sleep_jobs(2, "sleep 0.05");
+      Executor exec(topo, jobs, opts);
+      CHECK(exec.pressure_source().memory == group->jobs_dir() + "/memory.pressure");
+      CHECK(read_memory_reading(exec.pressure_source()).has_value());
+      const WaveStats s = exec.run_wave({2, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 2);
+    }
+  }
+  // Afterwards we are back where we were and the sweep's groups are gone.
+  CHECK(own_cgroup_path() == path);
+  CHECK(!std::filesystem::exists(sweep_dir));
 }
 
 TEST(jobs_that_fit_in_memory) {

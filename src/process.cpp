@@ -1,5 +1,7 @@
 #include "process.hpp"
 
+#include "cgroup.hpp"
+
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -118,6 +120,9 @@ Child spawn(const SpawnSpec& spec) {
   child.pid = pid;
   child.own_group = spec.new_process_group;
   child.pidfd.reset(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
+  // Into its control group while it is still waiting for the go-ahead, so that whatever
+  // it starts is born there.
+  if (!spec.cgroup_dir.empty()) child.in_cgroup = SweepCgroup::attach(spec.cgroup_dir, pid);
   if (spec.attach_perf) child.perf = PerfCounters::attach(pid);
 
   child.start_s = monotonic_seconds();

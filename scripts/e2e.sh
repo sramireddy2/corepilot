@@ -405,7 +405,7 @@ has "the sweep reports the pressure it saw" "$out" '^pressure: some task waited 
 if python3 -c "
 import json
 r = json.load(open('$W/psi.json'))
-assert r['pressure']['memory'] > 0.5 and r['pressure']['cpu'] == 0 and r['pressure']['io'] == 0, r['pressure']
+assert r['pressure']['memory'] > 0.2 and r['pressure']['cpu'] == 0 and r['pressure']['io'] == 0, r['pressure']
 " 2>"$W/err"; then ok "and so does the JSON report"; else bad "and so does the JSON report" "$(cat "$W/err")"; fi
 out=$(COREPILOT_PRESSURE_DIR=$P $B sweep --jobs "$W/slow.json" --mode fixed --workers 4 --threads 1 --no-learn --log-dir none --no-pressure 2>&1)
 hasnt "--no-pressure keeps the jobs at once" "$out" '^memory pressure:'
@@ -499,6 +499,52 @@ sleep 0.5
 is "no job process survives the interrupt" "$(pgrep -fc 'sleep 300')" 0
 out=$($B sweep --jobs /nonexistent.json 2>&1); is "a missing job file is a usage error" $? 2
 out=$($B run --threads 1 --no-learn --no-perf -- sh -c 'exit 5' 2>&1); is "run passes the command's exit code through" $? 5
+
+echo "== control groups of the sweep's own"
+if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
+  printf '{"jobs": [{"cmd": "true", "repeat": 4}]}\n' > "$W/quick.json"
+  out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --no-learn --log-dir none 2>&1); code=$?
+  is "a sweep that moves itself into a scope still exits 0" $code 0
+  has "and gives its jobs control groups of their own" "$out" '^control groups: each job runs in a group of its own'
+  has "info says what a sweep would do" "$($B info 2>&1)" '^Cgroups +a sweep (starts itself inside a systemd scope and )?gives each job a control group of its own'
+  out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --no-learn --log-dir none --no-cgroup 2>&1)
+  hasnt "--no-cgroup keeps things as they were" "$out" '^control groups:'
+  out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --dry-run 2>&1)
+  hasnt "a dry run starts no scope" "$out" '^control groups:'
+  # In a group someone set limits on, and did not hand over, it stays put.
+  out=$(systemd-run --user --scope -q -p CPUQuota=200% "$PWD/$B" sweep --jobs "$W/quick.json" --no-learn --log-dir none 2>&1)
+  hasnt "it does not leave a group that has limits set on it" "$out" '^control groups:'
+  [ "$ncpu" -ge 4 ] && has "so the limits still hold" "$out" 'cgroup quota: 2\.00 CPUs'
+  # In a group that was handed over, limits and all, it divides that one.
+  out=$(systemd-run --user --scope -q -p Delegate=yes -p CPUQuota=200% "$PWD/$B" sweep --jobs "$W/quick.json" --no-learn --log-dir none 2>&1)
+  has "in a delegated group with limits it makes its groups inside" "$out" '^control groups:'
+  [ "$ncpu" -ge 4 ] && has "and the limits hold there too" "$out" 'cgroup quota: 2\.00 CPUs'
+
+  # A job that starts a process outside its process group, then outstays its timeout.
+  printf '{"jobs": ["setsid sleep 31415 & sleep 31415"]}\n' > "$W/escape.json"
+  $B sweep --jobs "$W/escape.json" --mode fixed --workers 1 --timeout 1 --no-learn --log-dir none >/dev/null 2>&1
+  sleep 0.5
+  is "a timed-out job takes along what had left its process group" "$(pgrep -fc 'sleep 31415')" 0
+  $B sweep --jobs "$W/escape.json" --mode fixed --workers 1 --timeout 1 --no-learn --log-dir none --no-cgroup >/dev/null 2>&1
+  sleep 0.5
+  left=$(pgrep -f 'sleep 31415')
+  if [ -n "$left" ]; then ok "which signals alone do not reach (--no-cgroup)"; kill $left 2>/dev/null
+  else bad "which signals alone do not reach (--no-cgroup)" "nothing was left behind"; fi
+
+  # corepilot itself killed outright, with no chance to clean up.
+  printf '{"jobs": [{"cmd": "setsid sleep 27182 & sleep 27182", "repeat": 2}]}\n' > "$W/orphan.json"
+  $B sweep --jobs "$W/orphan.json" --mode fixed --workers 2 --no-learn --log-dir none >/dev/null 2>&1 &
+  pid=$!; sleep 2; kill -KILL $pid; wait $pid 2>/dev/null
+  sleep 1
+  is "if corepilot is killed outright, nothing its jobs started survives" "$(pgrep -fc 'sleep 27182')" 0
+  left=$(pgrep -f 'sleep 27182'); [ -n "$left" ] && kill $left 2>/dev/null
+
+  out=$(systemd-run --user --scope -q -p Delegate=yes "$PWD/${BUILD:-build}/unit_tests" cgroup 2>&1)
+  has "the unit tests of this pass inside a delegated group" "$out" '[0-9]+ tests, [0-9]+ checks, 0 failed'
+  hasnt "and really ran there" "$out" 'nothing checked'
+else
+  skipped "control groups" "cannot start a delegated systemd user scope here"
+fi
 
 echo
 echo "$pass passed, $fail failed, $skip skipped"

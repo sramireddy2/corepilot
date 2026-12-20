@@ -22,6 +22,7 @@ struct SpawnSpec {
   bool null_stdin = false;
   bool new_process_group = true; // lets the whole job tree be signalled at once
   bool attach_perf = true;
+  std::string cgroup_dir;        // a control group to put the process in before it starts; empty for none
 };
 
 struct Child {
@@ -30,6 +31,7 @@ struct Child {
   PerfCounters perf;
   double start_s = 0;
   bool own_group = false;
+  bool in_cgroup = false;  // it was put in the control group asked for
 };
 
 struct ExitStatus {

@@ -13,6 +13,7 @@
 #include <signal.h>
 
 #include "apps.hpp"
+#include "cgroup.hpp"
 #include "config.hpp"
 #include "energy.hpp"
 #include "jobs.hpp"
@@ -63,6 +64,10 @@ struct ExecOptions {
   // What a job of this sweep used the last time it ran, if that is remembered: stands in
   // for a job's size until one has finished here.
   long expected_job_kb = 0;
+  // The sweep's control groups, if it has them (see cgroup.hpp): each job then runs in a
+  // group of its own, is paused by freezing it and stopped by killing it, and pressure is
+  // read for the jobs alone.
+  SweepCgroup* cgroup = nullptr;
 };
 
 struct JobResult {
@@ -132,6 +137,10 @@ class Executor {
     return jobs_that_fit(opts_.memory_free_kb, largest_job_kb_ > 0 ? largest_job_kb_ : opts_.expected_job_kb);
   }
 
+  // Where pressure is read: the stand-in directory if one is set, else the jobs' control
+  // group if there is one, else the whole machine.
+  PressureSource pressure_source() const;
+
   bool interrupted() const { return interrupted_; }
   const std::vector<JobResult>& results() const { return results_; }
 
@@ -148,7 +157,13 @@ class Executor {
     bool paused = false;     // stopped (SIGSTOP) until memory pressure eases
     double paused_at = 0;
     double paused_s = 0;     // time spent paused so far; does not count towards a timeout
+    std::string cgroup_dir;  // its control group; empty if it has none
+    bool frozen = false;     // paused by freezing that group, not by SIGSTOP
   };
+
+  void pause_job(Running& r);
+  void resume_job(Running& r);
+  void kill_job(Running& r);  // the whole job: its process group, and its control group if it has one
 
   Running launch(size_t job, ExecConfig cfg, const std::vector<int>* cpus,
                  const std::vector<std::pair<std::string, std::string>>& env);

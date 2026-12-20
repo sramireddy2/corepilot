@@ -52,21 +52,69 @@ std::string pressure_dir() {
   return "/proc/pressure";
 }
 
-std::optional<PressureLine> read_pressure(const std::string& resource, const std::string& dir) {
-  std::ifstream in(dir + "/" + resource);
+namespace {
+
+std::optional<PressureLine> read_pressure_file(const std::string& path) {
+  std::ifstream in(path);
   if (!in) return std::nullopt;
   std::ostringstream text;
   text << in.rdbuf();
   return parse_pressure(text.str());
 }
 
-PressureTotals read_pressure_totals(const std::string& dir) {
+std::optional<SwapCounts> read_counters(const std::string& path, const std::string& in_key,
+                                        const std::string& out_key) {
+  std::ifstream in(path);
+  if (!in) return std::nullopt;
+  SwapCounts counts;
+  std::string key;
+  unsigned long long value = 0;
+  while (in >> key >> value) {
+    if (key == in_key) counts.in = value;
+    else if (key == out_key) counts.out = value;
+  }
+  return counts;
+}
+
+}  // namespace
+
+std::optional<PressureLine> read_pressure(const std::string& resource, const std::string& dir) {
+  return read_pressure_file(dir + "/" + resource);
+}
+
+PressureSource machine_pressure(const std::string& dir) {
+  PressureSource s;
+  s.cpu = dir + "/cpu";
+  s.memory = dir + "/memory";
+  s.io = dir + "/io";
+  s.counters = dir == "/proc/pressure" ? std::string("/proc/vmstat") : dir + "/vmstat";
+  return s;
+}
+
+PressureSource cgroup_pressure(const std::string& cgroup_dir) {
+  PressureSource s;
+  s.cpu = cgroup_dir + "/cpu.pressure";
+  s.memory = cgroup_dir + "/memory.pressure";
+  s.io = cgroup_dir + "/io.pressure";
+  if (std::ifstream(cgroup_dir + "/memory.stat")) {
+    s.counters = cgroup_dir + "/memory.stat";
+    s.in_key = "workingset_refault_anon";
+    s.out_key = "pgsteal";
+  } else {
+    s.counters = "/proc/vmstat";
+  }
+  return s;
+}
+
+PressureTotals read_pressure_totals(const PressureSource& source) {
   PressureTotals t;
-  if (const auto p = read_pressure("cpu", dir)) t.cpu_us = p->total_us;
-  if (const auto p = read_pressure("memory", dir)) t.memory_us = p->total_us;
-  if (const auto p = read_pressure("io", dir)) t.io_us = p->total_us;
+  if (const auto p = read_pressure_file(source.cpu)) t.cpu_us = p->total_us;
+  if (const auto p = read_pressure_file(source.memory)) t.memory_us = p->total_us;
+  if (const auto p = read_pressure_file(source.io)) t.io_us = p->total_us;
   return t;
 }
+
+PressureTotals read_pressure_totals(const std::string& dir) { return read_pressure_totals(machine_pressure(dir)); }
 
 std::optional<double> stalled_share(std::optional<uint64_t> before_us, std::optional<uint64_t> after_us,
                                     double seconds) {
@@ -75,29 +123,25 @@ std::optional<double> stalled_share(std::optional<uint64_t> before_us, std::opti
 }
 
 std::optional<SwapCounts> read_swap_counts(const std::string& dir) {
-  std::ifstream in(dir == "/proc/pressure" ? std::string("/proc/vmstat") : dir + "/vmstat");
-  if (!in) return std::nullopt;
-  SwapCounts counts;
-  std::string key;
-  unsigned long long value = 0;
-  while (in >> key >> value) {
-    if (key == "pswpin") counts.in = value;
-    else if (key == "pswpout") counts.out = value;
-  }
-  return counts;
+  const PressureSource s = machine_pressure(dir);
+  return read_counters(s.counters, s.in_key, s.out_key);
 }
 
-std::optional<MemoryReading> read_memory_reading(const std::string& dir) {
-  const auto memory = read_pressure("memory", dir);
+std::optional<MemoryReading> read_memory_reading(const PressureSource& source) {
+  const auto memory = read_pressure_file(source.memory);
   if (!memory) return std::nullopt;
   MemoryReading r;
   r.memory_us = memory->total_us;
-  if (const auto io = read_pressure("io", dir)) r.io_us = io->total_us;
-  if (const auto swap = read_swap_counts(dir)) {
+  if (const auto io = read_pressure_file(source.io)) r.io_us = io->total_us;
+  if (const auto swap = read_counters(source.counters, source.in_key, source.out_key)) {
     r.swapins = swap->in;
     r.swapouts = swap->out;
   }
   return r;
+}
+
+std::optional<MemoryReading> read_memory_reading(const std::string& dir) {
+  return read_memory_reading(machine_pressure(dir));
 }
 
 MemoryGovernor::MemoryGovernor(int workers, Params params)

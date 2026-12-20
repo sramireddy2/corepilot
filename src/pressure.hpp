@@ -68,6 +68,21 @@ struct MemoryReading {
 // Nothing if the kernel has no memory pressure file.
 std::optional<MemoryReading> read_memory_reading(const std::string& dir = pressure_dir());
 
+// Where readings come from: the whole machine's files, or those of one control group,
+// which count only what happens to the tasks in it.
+struct PressureSource {
+  std::string cpu, memory, io;  // files with a "some" line each
+  std::string counters;         // a file of "name value" lines holding the two page counters
+  std::string in_key = "pswpin", out_key = "pswpout";
+};
+PressureSource machine_pressure(const std::string& dir = pressure_dir());
+// A group has no pswpin and pswpout. What it has instead: anonymous pages faulted back in
+// soon after being pushed out (workingset_refault_anon), and pages taken from the group
+// (pgsteal). Without memory accounting in the group, the machine's counters stand in.
+PressureSource cgroup_pressure(const std::string& cgroup_dir);
+PressureTotals read_pressure_totals(const PressureSource& source);
+std::optional<MemoryReading> read_memory_reading(const PressureSource& source);
+
 // Decides how many jobs of a wave may be active at once from the memory pressure readings.
 //
 // Every `interval_s` it looks at the share of the time some task was stalled on memory

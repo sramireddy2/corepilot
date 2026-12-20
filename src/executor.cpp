@@ -130,16 +130,42 @@ Executor::Running Executor::launch(size_t job, ExecConfig cfg, const std::vector
   spec.null_stdin = true;
   spec.new_process_group = true;
   spec.attach_perf = opts_.perf;
+  if (opts_.cgroup) spec.cgroup_dir = opts_.cgroup->add_job();
 
   Running r;
   r.child = spawn(spec);
   r.job = job;
+  if (r.child.in_cgroup) r.cgroup_dir = spec.cgroup_dir;
+  else if (!spec.cgroup_dir.empty()) opts_.cgroup->remove_job(spec.cgroup_dir);
   if (!r.child.pidfd.valid()) {
     signal_child(r.child, SIGKILL);
     reap(r.child);
     throw Error("pidfd_open is not available (Linux 5.3 or newer is required)");
   }
   return r;
+}
+
+void Executor::pause_job(Running& r) {
+  r.frozen = !r.cgroup_dir.empty() && SweepCgroup::freeze(r.cgroup_dir, true);
+  if (!r.frozen) signal_child(r.child, SIGSTOP);
+}
+
+void Executor::resume_job(Running& r) {
+  if (r.frozen) SweepCgroup::freeze(r.cgroup_dir, false);
+  else signal_child(r.child, SIGCONT);
+  r.frozen = false;
+}
+
+void Executor::kill_job(Running& r) {
+  signal_child(r.child, SIGKILL);
+  // Also what left the job's process group: nothing leaves its control group.
+  if (!r.cgroup_dir.empty()) SweepCgroup::kill_all(r.cgroup_dir);
+}
+
+PressureSource Executor::pressure_source() const {
+  if (!opts_.pressure_dir.empty()) return machine_pressure(opts_.pressure_dir);
+  if (opts_.cgroup && pressure_dir() == "/proc/pressure") return cgroup_pressure(opts_.cgroup->jobs_dir());
+  return machine_pressure();
 }
 
 WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, std::string_view phase,
@@ -175,15 +201,15 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   const auto paused_count = [&] {
     return static_cast<size_t>(std::count_if(slots.begin(), slots.end(), [](const auto& s) { return s && s->paused; }));
   };
-  const auto continue_job = [](Running& r, double now) {
-    signal_child(r.child, SIGCONT);
+  const auto continue_job = [this](Running& r, double now) {
+    resume_job(r);
     r.paused = false;
     r.paused_s += now - r.paused_at;
   };
   if (!governor_) governor_.emplace(cfg.workers, opts_.pressure);
   MemoryGovernor& governor = *governor_;
   governor.begin_wave(cfg.workers);
-  const std::string psi_dir = opts_.pressure_dir.empty() ? pressure_dir() : opts_.pressure_dir;
+  const PressureSource psi = pressure_source();
   size_t limit = opts_.heed_memory_pressure ? static_cast<size_t>(governor.limit()) : slots.size();
   double next_pressure_s = 0;
   const auto heed_pressure = [&] {
@@ -191,7 +217,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     const double now = monotonic_seconds();
     if (now < next_pressure_s) return;
     next_pressure_s = now + opts_.pressure.interval_s;
-    if (const auto reading = read_memory_reading(psi_dir)) {
+    if (const auto reading = read_memory_reading(psi)) {
       const int active = static_cast<int>(running - paused_count());
       limit = static_cast<size_t>(std::max(1, governor.update(now, *reading, active)));
     }
@@ -219,7 +245,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
         if (!newest || slot->child.start_s > newest->child.start_s) newest = &*slot;
       }
       if (!newest) break;
-      signal_child(newest->child, SIGSTOP);
+      pause_job(*newest);
       newest->paused = true;
       newest->paused_at = now;
       ++paused;
@@ -300,8 +326,10 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
         // left in its process group goes with it: a background child that ignored the
         // signal (shells start background commands with SIGINT ignored) would otherwise
         // outlive the sweep. Sent before reaping, while the process id is still held.
-        if (interrupted_ || slot->timed_out || slot->abandoned) signal_child(slot->child, SIGKILL);
+        const bool stopped = interrupted_ || slot->timed_out || slot->abandoned;
+        if (stopped) kill_job(*slot);
         result.status = reap(slot->child);
+        if (!slot->cgroup_dir.empty()) opts_.cgroup->remove_job(slot->cgroup_dir, stopped);
         slot.reset();
         --running;
         if (cut_short && result.status.term_signal == SIGKILL) {
@@ -322,7 +350,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       for (auto& slot : slots) {
         if (!slot) continue;
         slot->abandoned = true;
-        signal_child(slot->child, SIGKILL);
+        kill_job(*slot);
       }
     }
     draw_status(cfg, phase, running, done, wave_start);
@@ -355,10 +383,11 @@ void Executor::on_signal(std::vector<std::optional<Running>>& slots) {
     if (!slot) continue;
     // First signal: pass it on and allow a grace period. A second one kills outright.
     // A closed terminal is passed on as SIGTERM, which jobs are more likely to honour.
-    signal_child(slot->child, first ? (sig == SIGHUP ? SIGTERM : sig) : SIGKILL);
+    if (first) signal_child(slot->child, sig == SIGHUP ? SIGTERM : sig);
+    else kill_job(*slot);
     if (slot->paused) {
       // A paused job does not see the signal until it is continued.
-      signal_child(slot->child, SIGCONT);
+      resume_job(*slot);
       slot->paused = false;
       slot->paused_s += now - slot->paused_at;
     }
@@ -379,7 +408,7 @@ void Executor::on_tick(std::vector<std::optional<Running>>& slots) {
   for (auto& slot : slots) {
     if (!slot) continue;
     if (slot->kill_at > 0 && now >= slot->kill_at) {
-      signal_child(slot->child, SIGKILL);
+      kill_job(*slot);
       slot->kill_at = now + 1.0;
     }
     if (opts_.timeout_s > 0 && !slot->timed_out && !slot->paused &&

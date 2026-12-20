@@ -40,7 +40,8 @@ keep build output out of it: `make BUILD=$HOME/.cache/corepilot-build`.
 Prints the CPU model, physical and logical core counts, SMT, performance and efficiency
 cores when they can be told apart, the cache hierarchy and what shares it, cache domains
 and NUMA nodes when there is more than one, memory, cgroup CPU and memory limits, whether
-hardware counters work, whether energy can be measured and from what, the thread budgets
+hardware counters work, whether energy can be measured and from what, the kernel's
+pressure readings, whether a sweep would get control groups of its own, the thread budgets
 the topology suggests, and the shapes a sweep would try. `corepilot info --json` prints
 the discovered hardware alone, for scripts.
 
@@ -92,8 +93,10 @@ Each job's output goes to `corepilot-logs/job-NNNN.log` (`--log-dir` changes tha
 ends with the energy the sweep used, its average power and the energy per job, and the
 report carries the same. Ctrl-C, SIGTERM or a closed terminal
 passes the signal to every running job's process group, waits three seconds, then kills
-what is left. (If corepilot itself is killed with SIGKILL, each job's main process dies
-with it, but processes that job had forked can survive; cgroups will close that gap.)
+what is left: everything the job started where the sweep has control groups (below), the
+job's process group where it has none. If corepilot itself is killed with SIGKILL, each
+job's main process dies with it; with control groups so does everything else the jobs
+started, without them processes a job had forked can survive.
 
 **Fitting in memory.** Before any job runs, CorePilot notes how much memory is free: what
 the kernel reports as available, or less if a cgroup's limit (`memory.max`, or the soft
@@ -120,7 +123,8 @@ never paused on this estimate, only on real pressure.
 
 **Running short of memory.** Jobs that do not fit in memory together get next to nothing
 done: the kernel spends its time moving their pages to swap and back. While a wave runs,
-CorePilot reads the kernel's pressure files (`/proc/pressure`, Linux 4.20 and newer) every
+CorePilot reads the kernel's pressure files (`/proc/pressure`, Linux 4.20 and newer; those
+of the jobs' own control group where the sweep has one) every
 two seconds. When some task was stalled waiting for memory a fifth of the time or more
 (time stalled on the disk counts too while pages are going out to swap and coming back),
 it halves the number of jobs that may be active:
@@ -129,8 +133,9 @@ it halves the number of jobs that may be active:
 memory pressure: some task was stalled waiting for memory up to 86% of the time; jobs at once lowered from 8 to 1, pausing running jobs 8 times until there was room (--no-pressure keeps them)
 ```
 
-Running jobs beyond the limit are paused (`SIGSTOP`, the newest first) and continued
-(`SIGCONT`) as the others finish, and no new job starts while one is paused. After three
+Running jobs beyond the limit are paused (by freezing their control group, or with
+`SIGSTOP` where the sweep has none; the newest first) and continued
+as the others finish, and no new job starts while one is paused. After three
 calm readings the limit goes up by one; a raise that brings the stalls straight back is
 undone, and the next one waits twice as long. The limit carries over to the sweep's later
 waves, and shapes with more jobs at once are dropped from the search. Nothing is killed
@@ -139,6 +144,40 @@ that must not stand still (one holding a connection that times out, say) is a re
 `--no-pressure`. Pressure on the CPUs and the disk is not acted on; the summary and the
 report (`pressure`) say how much of the sweep some task spent waiting for each, and
 `corepilot info` shows the current readings.
+
+**Control groups.** Where systemd lets a user have them, a sweep gives each job a control
+group (cgroup v2) of its own, and says so:
+
+```
+control groups: each job runs in a group of its own, so it is paused and stopped whole, and pressure is read for the jobs alone (--no-cgroup turns this off)
+```
+
+Three things follow. Pressure is read for the sweep's jobs alone, so another program
+swapping on the same machine does not make the sweep run fewer jobs (it did: see
+[Measured on this machine](#measured-on-this-machine)). A job is paused by freezing its
+group, which catches every process it started and which the job can neither see nor
+ignore. And a job that is stopped (timeout, Ctrl-C, an abandoned trial) is stopped whole:
+a process it started cannot get away by leaving the job's process group, and if corepilot
+itself is killed, a small watchdog process kills all the jobs' groups. A job that ends
+normally and leaves a process running is left alone, as before.
+
+None of this needs root. It needs a group that is the user's to divide, which systemd
+calls delegated:
+
+- Started inside one (`systemd-run --user --scope -p Delegate=yes corepilot sweep ...`, or
+  a service with `Delegate=yes`), the sweep makes its groups there. Limits set on that
+  scope or service keep applying to the whole sweep.
+- Started from a plain login shell, the sweep starts itself again inside such a scope of
+  the user's systemd (`systemd-run --user --scope`), which takes a few hundredths of a
+  second. It does this only where a sweep left running after logout (`nohup`, tmux,
+  screen) would still survive: under WSL, or where the user's systemd outlives the login
+  (`loginctl enable-linger`). Elsewhere `corepilot info` says what is missing.
+- Anywhere else (a group someone set limits on without delegating it, a batch scheduler's
+  job, a container, a system without systemd) it stays where it is and works as before,
+  with signals and the whole machine's pressure. It never moves out of a group that has
+  limits on it.
+
+`--no-cgroup` turns all of it off; a `--dry-run` never starts a scope.
 
 Modes:
 
@@ -634,6 +673,29 @@ finished after ten minutes). And the kernel's memory reading alone understates t
 nothing was getting done it showed tasks stalled on memory 3 to 13% of the time and on
 the disk 70 to 90%, which is why disk stalls count while pages move both ways.
 
+**Control groups.** Two questions, each measured with real jobs.
+
+Does reading the jobs' own pressure keep another program's swapping from being taken for
+theirs? 32 CPU-bound jobs that need almost no memory, 8 at once, while three processes in
+a memory-limited scope of their own swap without pause beside them (the machine as a whole
+then reports tasks stalled on memory 5 to 6% of the time and on the disk about 40%):
+
+| | Time for 32 jobs |
+|---|---|
+| Nothing beside them, with groups and with `--no-cgroup` | 7.0 s, 7.0 s and 7.1 s |
+| Beside the swapping program, each job in a group | 12.9 s, 13.2 s; jobs at once never lowered, own memory and disk stalls 0% |
+| Beside the swapping program, `--no-cgroup` | 42.6 s, 42.8 s; jobs at once lowered from 8 to 1, 7 jobs paused |
+
+Without groups the sweep took the other program's stalls for its own and ran one job at
+a time for no reason, three times slower. (The 13 s against 7 s is the other program's
+real cost: it and the kernel's swapping use the CPUs too.)
+
+Does it change anything when the sweep's own jobs are short of memory? The 24 jobs of
+300 MB under the 800 MB limit again, 8 at once, first time: 56.6 s and 62 s with signals
+and the machine's readings, 59.6 s and 56.1 s with groups, the freezer and the jobs' own
+readings. No difference: the group's readings set off the same response, and the cost is
+still the pages pushed out in the first second.
+
 To repeat the sweeps (any Python with the three libraries will do):
 
 ```bash
@@ -656,8 +718,11 @@ the CPUs, that a shape which cannot catch up is skipped, that a sweep runs fewer
 once and pauses running ones while a stand-in for the kernel's pressure files reports
 stalls on memory, that inside a memory-limited systemd scope shapes too big to fit are
 dropped and a sweep that comes back starts no more jobs at once than fit, failures,
-timeouts, and that Ctrl-C leaves no process
-behind. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
+timeouts, that Ctrl-C leaves no process
+behind, and what control groups add: that a sweep moves itself into a scope but never out
+of a group with limits on it, that a timed-out job takes along a process that had left
+its process group (and that without groups it does not), and that nothing the jobs
+started survives corepilot being killed with SIGKILL. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
 names a Python that can import TensorFlow, which usually needs an environment of its own;
 `RSCRIPT`, `JULIA`, `JAVA` and `CARGO` say where those are when they are not on `PATH`.
 
@@ -724,6 +789,7 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Hardware counters (cycles, instructions, cache and branch misses) | Implemented, including one event per PMU on hybrid CPUs. **Cannot be run under WSL2:** the hypervisor hides the counters (the CPU itself reports none through CPUID), and nothing inside the VM changes that. The software events, which use the same machinery, are tested |
 | Energy | RAPL counters and the battery gauge. The battery path is measured for real on the development laptop and agrees with Windows' own reading; **the RAPL path is tested only against a synthetic counter tree**, since WSL2 has no RAPL |
 | Process control | fork/exec, process groups, pidfd + epoll, signalfd, timerfd, affinity, timeouts |
+| A control group for each job | Works where systemd runs a user's units and the kernel has cgroup v2 with `cgroup.kill` (Linux 5.14); tested here under WSL2 with systemd 255, in the suites and with real jobs (see [Measured on this machine](#measured-on-this-machine)). **Not tested:** a login session on a native Linux machine (there it is used only if the user lingers), a `Delegate=yes` system service, older systemd. Without any of these a sweep works as before |
 | Adaptive sweep, grid, fixed | Works |
 | Skipping shapes that cannot catch up | Works, and saves little here: see [Measured on this machine](#measured-on-this-machine) |
 | No more jobs at once than fit in free memory | Works from the first finished job on, and from the start for a sweep that has run before or that explores; tested with real jobs inside a memory-limited systemd scope. A first-time sweep at a fixed shape still starts blind |
@@ -731,8 +797,9 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Per-command thread learning (`run`) | Works |
 | Profile store | Tab-separated log in `~/.local/share/corepilot/profiles.tsv` |
 
-Not built yet: choosing shapes by energy (it is measured and reported only), putting jobs
-in their own cgroups (limits are read, not created), the terminal dashboard, SQLite as the
+Not built yet: choosing shapes by energy (it is measured and reported only), limits of
+its own on a job's group (each job has a group, but CorePilot sets no memory or CPU limit
+on it), the terminal dashboard, SQLite as the
 store, a CMake build, and reacting to hardware counters (they are reported, not yet used
 to choose shapes).
 
@@ -781,6 +848,7 @@ src/energy.*         energy from RAPL counters or the battery gauge
 src/process.*        fork/exec with affinity, environment, pidfd, counters
 src/load.*           what other programs are using of the CPUs, from /proc/stat
 src/pressure.*       the kernel's pressure readings, and the limit on jobs at once they set
+src/cgroup.*         a control group for the sweep and one for each job; the watchdog
 src/executor.*       epoll loop that runs waves of jobs
 src/optimizer.*      candidate shapes and successive halving
 src/profile_store.*  stored measurements
