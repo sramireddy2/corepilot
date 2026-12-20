@@ -68,6 +68,9 @@ struct ExecOptions {
   // group of its own, is paused by freezing it and stopped by killing it, and pressure is
   // read for the jobs alone.
   SweepCgroup* cgroup = nullptr;
+  // If positive, no job may use more memory than this: one that needs more is killed by
+  // the kernel, alone, and counts as failed. Needs `cgroup`, with memory accounting.
+  uint64_t job_memory_limit_kb = 0;
 };
 
 struct JobResult {
@@ -76,6 +79,7 @@ struct JobResult {
   std::string phase;
   ExitStatus status;
   bool timed_out = false;
+  bool over_memory = false;  // killed for needing more than the limit on a job's memory
   std::string error;  // set when the job could not be started at all
 
   bool ok() const { return error.empty() && !timed_out && status.ok(); }
@@ -99,6 +103,8 @@ struct WaveStats {
   int paused = 0;                   // times a running job was paused to get down to that limit
   int memory_fit = 0;               // jobs at once that fit in memory, if that held this wave back; else 0
   double memory_stall = 0;          // largest share of an interval with tasks stalled on memory
+  int paused_for_use = 0;           // times a running job was paused because the jobs' measured memory outgrew what was free
+  size_t over_memory = 0;           // jobs killed for needing more than the limit on a job's memory
 
   size_t completed() const { return succeeded + failed; }
   double throughput() const { return wall_s > 0 ? static_cast<double>(succeeded) / wall_s : 0.0; }
@@ -130,8 +136,9 @@ class Executor {
   // How later waves place their jobs.
   void set_pin(PinMode pin) { opts_.pin = pin; }
 
-  // The most memory any job so far has used, and how many such jobs fit at once (0 while
-  // no job has finished or the free memory is unknown).
+  // The most memory any job so far has used (where jobs have control groups that count
+  // their memory, also what running jobs hold now), and how many such jobs fit at once (0
+  // while that or the free memory is unknown).
   long largest_job_kb() const { return largest_job_kb_; }
   int memory_fit() const {
     return jobs_that_fit(opts_.memory_free_kb, largest_job_kb_ > 0 ? largest_job_kb_ : opts_.expected_job_kb);
@@ -159,7 +166,20 @@ class Executor {
     double paused_s = 0;     // time spent paused so far; does not count towards a timeout
     std::string cgroup_dir;  // its control group; empty if it has none
     bool frozen = false;     // paused by freezing that group, not by SIGSTOP
+    long use_kb = -1;        // memory its group holds, as last read; negative if never read
+    long peak_kb = 0;        // the most it was seen to hold
+    double read_s = 0;       // when it was last read
+    int readings = 0;        // times it was read while running
+    long long cpu_usec = 0;  // CPU time it had used when last read (read only while the others wait for it)
+    double rate_kb_s = 0;    // how fast it grew between the last two readings
+    long steady_from_kb = -1;  // what it held when it last grew noticeably,
+    double steady_since = 0;   // and when that was
   };
+
+  // Whether the memory of running jobs can be read as they run.
+  bool measures_jobs() const {
+    return opts_.fit_to_memory && opts_.memory_free_kb > 0 && opts_.cgroup && opts_.cgroup->accounts_memory();
+  }
 
   void pause_job(Running& r);
   void resume_job(Running& r);
@@ -184,6 +204,11 @@ class Executor {
   double last_energy_sample_s_ = 0;
   std::optional<MemoryGovernor> governor_;  // one for all waves: a lowered limit carries over
   long largest_job_kb_ = 0;
+  // Whether a job's size is known well enough to start as many as fit: one has finished,
+  // the size is remembered, or a running one has stopped growing. Until then, where jobs
+  // can be measured as they run, one is started first and the rest wait for it.
+  bool size_known_ = false;
+  double first_start_s_ = 0;  // when that first job started
 };
 
 }  // namespace corepilot

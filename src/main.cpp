@@ -7,6 +7,7 @@
 //   corepilot profiles                     what has been learned so far
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -90,13 +91,17 @@ sweep options:
                           even jobs as fast as one running alone could not catch up
   --no-pressure           keep the number of jobs at once whatever memory they need; by
                           default no more are started than fit in the memory that was
-                          free, going by the jobs finished so far, and while the kernel
+                          free, going by the largest job seen, and while the kernel
                           reports tasks stalled waiting for memory the number is
                           lowered and running jobs beyond it are paused
   --no-cgroup             do not give the jobs control groups of their own; by default,
                           where systemd lets a user have them, each job runs in one: it
                           is paused by freezing it, stopped together with everything it
-                          started, and memory pressure is read for the jobs alone
+                          started, memory pressure is read for the jobs alone, and a
+                          job's memory is measured while it runs
+  --job-memory SIZE       no job may use more memory than SIZE (500M, 2G, ...): one that
+                          needs more is stopped, alone, and counts as failed. Needs the
+                          control groups above
   --patience K            abandon a trial once it is K times slower than the best shape
                           so far; its unfinished jobs are run again later (default 3,
                           0 never abandons)
@@ -139,6 +144,26 @@ int int_value(const std::string& text, const std::string& flag, int min) {
   const auto v = parse_int(text);
   if (!v || *v < min || *v > 1'000'000) throw Error(std::format("{}: '{}' is not a valid number", flag, text));
   return static_cast<int>(*v);
+}
+
+// A size with its unit, as in 500M, 2G or 1.5GiB, in kB.
+uint64_t size_kb_value(const std::string& text, const std::string& flag) {
+  size_t unit_at = 0;
+  while (unit_at < text.size() && (std::isdigit(static_cast<unsigned char>(text[unit_at])) || text[unit_at] == '.')) {
+    ++unit_at;
+  }
+  const auto number = parse_double(text.substr(0, unit_at));
+  std::string unit = text.substr(unit_at);
+  for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (unit.ends_with("ib")) unit.resize(unit.size() - 2);
+  else if (unit.size() == 2 && unit[1] == 'b') unit.resize(1);
+  const double kb_per_unit = unit == "k" ? 1.0 : unit == "m" ? 1024.0 : unit == "g" ? 1024.0 * 1024 :
+                             unit == "t" ? 1024.0 * 1024 * 1024 : 0.0;
+  if (!number || kb_per_unit == 0.0 || *number * kb_per_unit < 1024.0 || *number * kb_per_unit > 1e15) {
+    throw Error(std::format("{}: '{}' is not a size (give a number and a unit, as in 500M or 2G; 1M at the least)",
+                            flag, text));
+  }
+  return static_cast<uint64_t>(*number * kb_per_unit);
 }
 
 double double_value(const std::string& text, const std::string& flag, double min, double max) {
@@ -630,6 +655,7 @@ struct SweepOptions {
   double timeout_s = 0, explore_fraction = 0.35, patience = 3.0;
   bool explore = false, dry_run = false, learn = true, perf = true, predict = true, pressure = true;
   bool cgroup = true;
+  uint64_t job_memory_kb = 0;  // --job-memory; 0 for no limit
 };
 
 // Whether the group at `dir` is ours to divide: delegated by systemd, or the scope we just
@@ -687,6 +713,7 @@ SweepOptions parse_sweep(Args& args) {
     else if (flag == "--no-predict") o.predict = false;
     else if (flag == "--no-pressure") o.pressure = false;
     else if (flag == "--no-cgroup") o.cgroup = false;
+    else if (flag == "--job-memory") o.job_memory_kb = size_kb_value(args.value(flag), flag);
     else if (flag == "--dry-run") o.dry_run = true;
     else if (flag == "--no-learn") o.learn = false;
     else if (flag == "--no-perf") o.perf = false;
@@ -800,6 +827,7 @@ void write_report(const std::string& path, const JobSet& jobs, const Topology& t
                        i ? "," : "", r.job, json_escape(jobs.jobs[r.job].display), json_escape(r.phase),
                        r.cfg.workers, r.cfg.threads, r.ok(), st.exit_code, st.term_signal, r.timed_out, st.elapsed_s,
                        st.user_s, st.sys_s, st.max_rss_kb, st.voluntary_cs, st.involuntary_cs);
+    if (r.over_memory) out << ", \"over_memory\": true";
     if (!r.error.empty()) out << std::format(", \"error\": \"{}\"", json_escape(r.error));
     if (const auto v = st.perf.get(Counter::Cycles)) out << std::format(", \"cycles\": {}", *v);
     if (const auto v = st.perf.get(Counter::Instructions)) out << std::format(", \"instructions\": {}", *v);
@@ -816,6 +844,11 @@ int cmd_sweep(Args& args) {
   // that it outlives it.
   std::unique_ptr<SweepCgroup> cgroup;
   if (o.cgroup && !o.dry_run) cgroup = sweep_cgroup();
+  if (o.job_memory_kb > 0 && !o.dry_run && !(cgroup && cgroup->accounts_memory())) {
+    throw Error(!o.cgroup ? "--job-memory needs a control group for each job, so it cannot be used with --no-cgroup"
+                          : "--job-memory needs a control group for each job, and this sweep cannot have them here "
+                            "(the Cgroups line of `corepilot info` says why)");
+  }
   const Topology topo = load_topology(!o.dry_run);
   JobSet jobs = load_jobs(o.jobs_path);
   if (!o.name.empty()) jobs.name = o.name;
@@ -894,6 +927,10 @@ int cmd_sweep(Args& args) {
     std::cout << "control groups: each job runs in a group of its own, so it is paused and stopped whole, and "
                  "pressure is read for the jobs alone (--no-cgroup turns this off)\n";
   }
+  if (o.job_memory_kb > 0) {
+    std::cout << std::format("memory limit: a job that needs more than {} is stopped and counts as failed "
+                             "(--job-memory)\n", human_bytes(o.job_memory_kb * 1024));
+  }
   if (o.pin == PinMode::Auto) {
     // Measured once, before any job starts; it holds for the whole sweep.
     if (const auto load = other_load(topo); load && load->busy) {
@@ -934,6 +971,7 @@ int cmd_sweep(Args& args) {
   eopts.perf = o.perf;
   eopts.heed_memory_pressure = o.pressure;
   eopts.cgroup = cgroup.get();
+  eopts.job_memory_limit_kb = o.job_memory_kb;
   // What was free before any job ran. Once a job's size is known, no more are started at
   // once than fit in it; the search drops shapes that would not fit whatever the flag says.
   const uint64_t mem_free_kb = topo.memory_headroom_bytes() / 1024;
@@ -999,6 +1037,11 @@ int cmd_sweep(Args& args) {
       search.prune_workers_above(s.fewest_at_once,
                                  std::format("dropped: memory pressure with more than {} job{} at once",
                                              s.fewest_at_once, s.fewest_at_once == 1 ? "" : "s"));
+    }
+    if (s.paused_for_use > 0) {
+      std::cout << std::format("memory: the running jobs came to hold more than 85% of the {} that was free; the "
+                               "newest were paused {} time{} until there was room (--no-pressure keeps them)\n",
+                               human_bytes(mem_free_kb * 1024), s.paused_for_use, s.paused_for_use == 1 ? "" : "s");
     }
     if (s.memory_fit > 0 && s.memory_fit != announced_fit) {
       announced_fit = s.memory_fit;
@@ -1070,7 +1113,8 @@ int cmd_sweep(Args& args) {
       exec.set_pin(PinMode::Auto);
       // (A wave held up by memory pressure says nothing about pinning.)
       const auto clean = [&](const WaveStats& s) {
-        return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 && !aborted &&
+        return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 &&
+               s.paused_for_use == 0 && !aborted &&
                !exec.interrupted();
       };
       if (clean(loose)) {
@@ -1205,6 +1249,22 @@ int cmd_sweep(Args& args) {
         std::cout << "  first start error: " << r.error << "\n";
         break;
       }
+    }
+    size_t over_memory = 0;
+    for (const auto& r : exec.results()) over_memory += r.over_memory ? 1 : 0;
+    if (over_memory > 0) {
+      std::cout << std::format("  {} of them needed more than the {} a job may use (--job-memory) and {} stopped:",
+                               over_memory, human_bytes(o.job_memory_kb * 1024), over_memory == 1 ? "was" : "were");
+      size_t listed = 0;
+      for (const auto& r : exec.results()) {
+        if (!r.over_memory) continue;
+        if (++listed > 10) {
+          std::cout << " ...";
+          break;
+        }
+        std::cout << " " << r.job;
+      }
+      std::cout << "\n";
     }
     if (!o.log_dir.empty()) std::cout << std::format("job output is in {}/job-NNNN.log\n", o.log_dir);
   }

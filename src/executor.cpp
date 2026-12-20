@@ -23,6 +23,8 @@ constexpr uint64_t kTagSlotBase = 2;
 
 constexpr double kInterruptGraceS = 3.0;
 constexpr double kTimeoutGraceS = 2.0;
+// How long the jobs of a sweep wait for the first one to show its size, at most.
+constexpr double kSizeWaitS = 3.0;
 
 void epoll_add(int epfd, int fd, uint64_t tag) {
   epoll_event ev{};
@@ -48,7 +50,7 @@ Executor::Executor(const Topology& topo, const JobSet& jobs, ExecOptions options
   timer_fd_.reset(timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK));
   if (!timer_fd_.valid()) throw errno_error("timerfd_create");
   itimerspec tick{};
-  tick.it_interval.tv_nsec = 250'000'000;
+  tick.it_interval.tv_nsec = 100'000'000;  // also how often the memory of running jobs is read
   tick.it_value = tick.it_interval;
   if (timerfd_settime(timer_fd_.get(), 0, &tick, nullptr) != 0) throw errno_error("timerfd_settime");
 
@@ -67,6 +69,7 @@ Executor::Executor(const Topology& topo, const JobSet& jobs, ExecOptions options
   if (sigprocmask(SIG_BLOCK, &mask, &old_mask_) != 0) throw errno_error("sigprocmask");
 
   tty_ = opts_.progress && isatty(STDERR_FILENO) == 1;
+  size_known_ = opts_.expected_job_kb > 0;
 }
 
 Executor::~Executor() {
@@ -131,12 +134,24 @@ Executor::Running Executor::launch(size_t job, ExecConfig cfg, const std::vector
   spec.new_process_group = true;
   spec.attach_perf = opts_.perf;
   if (opts_.cgroup) spec.cgroup_dir = opts_.cgroup->add_job();
+  // The limit is on the group before the job is in it. A job that cannot be given the
+  // limit asked for is not run without it.
+  const bool limited = opts_.job_memory_limit_kb > 0;
+  if (limited && (spec.cgroup_dir.empty() || !SweepCgroup::limit_memory(spec.cgroup_dir, opts_.job_memory_limit_kb))) {
+    if (!spec.cgroup_dir.empty()) opts_.cgroup->remove_job(spec.cgroup_dir);
+    throw Error("the limit on the job's memory could not be set");
+  }
 
   Running r;
   r.child = spawn(spec);
   r.job = job;
   if (r.child.in_cgroup) r.cgroup_dir = spec.cgroup_dir;
-  else if (!spec.cgroup_dir.empty()) opts_.cgroup->remove_job(spec.cgroup_dir);
+  else if (!spec.cgroup_dir.empty()) opts_.cgroup->remove_job(spec.cgroup_dir, limited);
+  if (limited && r.cgroup_dir.empty()) {
+    signal_child(r.child, SIGKILL);
+    reap(r.child);
+    throw Error("the job could not be put in its control group, so the limit on its memory would not hold");
+  }
   if (!r.child.pidfd.valid()) {
     signal_child(r.child, SIGKILL);
     reap(r.child);
@@ -222,8 +237,84 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       limit = static_cast<size_t>(std::max(1, governor.update(now, *reading, active)));
     }
   };
+  // Where each job has a control group that counts its memory, what running jobs hold is
+  // read at every tick, and three things are done with it.
+  //
+  // It counts towards the largest job seen, so the number that fit is known while the
+  // first jobs still run, not only once one has finished.
+  //
+  // A sweep whose jobs' size is not known starts one job and lets the others wait until
+  // that one shows its size: a job can reach its full size in less than a tenth of a
+  // second (measured: 276 MB after 78 ms), so jobs started together cannot be caught in
+  // time, and what they push out to swap has to be read back. While the others wait the
+  // first is read every fiftieth of a second. They start once it has not grown for a
+  // fifth of a second, or once there is room for all of them even if each came to twice
+  // what the first holds, or to what it would hold after another second of growing as
+  // fast as it does now; and after three seconds whatever it does. The second of these
+  // is believed only of a job that has used a twentieth of a second of CPU time or is a
+  // second old: one that has only just been started holds next to nothing, and says
+  // nothing by it (measured: a job read 20 and 40 ms after a cold start let the other
+  // seven go, and the sweep took 34 s instead of 13).
+  //
+  // And if the running jobs together come to hold more than fits, because they grew
+  // later, the newest are paused before the kernel starts to swap.
+  const bool measure = measures_jobs();
+  const uint64_t budget_kb = opts_.memory_free_kb * 85 / 100;
+  const auto measure_jobs = [&] {
+    if (!measure) return;
+    const double now = monotonic_seconds();
+    for (auto& slot : slots) {
+      if (!slot || slot->cgroup_dir.empty()) continue;
+      const long kb = SweepCgroup::memory_kb(slot->cgroup_dir);
+      if (kb < 0) continue;
+      const long before = slot->use_kb;
+      const double before_s = slot->read_s;
+      slot->use_kb = kb;
+      slot->read_s = now;
+      slot->peak_kb = std::max(slot->peak_kb, kb);
+      largest_job_kb_ = std::max(largest_job_kb_, kb);
+      if (slot->paused) continue;
+      ++slot->readings;
+      if (!size_known_) slot->cpu_usec = std::max(SweepCgroup::cpu_usec(slot->cgroup_dir), 0LL);
+      if (before >= 0 && now > before_s) {
+        slot->rate_kb_s = static_cast<double>(std::max(kb - before, 0L)) / (now - before_s);
+      }
+      if (slot->steady_from_kb < 0 || kb > slot->steady_from_kb + slot->steady_from_kb / 20 + 4096) {
+        slot->steady_from_kb = kb;
+        slot->steady_since = now;
+      } else if (now - slot->steady_since >= 0.2) {
+        size_known_ = true;
+      }
+    }
+  };
+  bool waiting_for_size = false;
+  const auto size_allows_start = [&] {
+    if (!measure || size_known_) return true;
+    const double now = monotonic_seconds();
+    if (running == 0) {
+      if (first_start_s_ == 0) first_start_s_ = now;
+      return true;
+    }
+    if (now - first_start_s_ > kSizeWaitS) {
+      size_known_ = true;
+      return true;
+    }
+    // What a job may come to, going by those read twice at least: one reading says
+    // nothing about how fast a job is growing.
+    double may_reach_kb = 0;
+    for (const auto& slot : slots) {
+      if (!slot || slot->readings < 2) continue;
+      if (slot->cpu_usec < 50'000 && now - slot->child.start_s < 1.0) continue;
+      const double now_kb = static_cast<double>(slot->use_kb);
+      may_reach_kb = std::max({may_reach_kb, 1024.0, 2 * now_kb, now_kb + slot->rate_kb_s * 1.0});
+    }
+    const bool room_for_all = may_reach_kb > 0 &&
+                              static_cast<double>(running + 1) * may_reach_kb <= static_cast<double>(budget_kb);
+    waiting_for_size = !room_for_all;
+    return room_for_all;
+  };
   // What may be started or continued: the pressure limit, and no more than fit in memory
-  // going by the jobs finished so far. The second never pauses a job by itself.
+  // going by the largest job seen. The second never pauses a job by itself.
   const auto room = [&] {
     size_t at_once = std::min(slots.size(), limit);
     if (opts_.fit_to_memory) {
@@ -238,18 +329,33 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     const double now = monotonic_seconds();
     const bool stopping = interrupted_ || stats.abandoned;
     size_t paused = paused_count();
-    while (!stopping && running - paused > limit) {
+    const auto pause_newest = [&] {
       Running* newest = nullptr;
       for (auto& slot : slots) {
         if (!slot || slot->paused || slot->kill_at > 0) continue;
         if (!newest || slot->child.start_s > newest->child.start_s) newest = &*slot;
       }
-      if (!newest) break;
+      if (!newest) return false;
       pause_job(*newest);
       newest->paused = true;
       newest->paused_at = now;
       ++paused;
+      return true;
+    };
+    while (!stopping && running - paused > limit) {
+      if (!pause_newest()) break;
       ++stats.paused;
+    }
+    // The jobs still running hold more than fits: the newest wait, one job at the least
+    // goes on. What a paused job holds is not counted: the kernel can move it out of the
+    // way, once.
+    while (measure && !stopping && running - paused > 1) {
+      uint64_t held_kb = 0;
+      for (const auto& slot : slots) {
+        if (slot && !slot->paused && slot->use_kb > 0) held_kb += static_cast<uint64_t>(slot->use_kb);
+      }
+      if (held_kb <= budget_kb || !pause_newest()) break;
+      ++stats.paused_for_use;
     }
     while (paused > 0 && (stopping || running - paused < room())) {
       Running* oldest = nullptr;
@@ -271,15 +377,18 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     stats.cpu_s += result.status.user_s + result.status.sys_s;
     stats.max_rss_kb = std::max(stats.max_rss_kb, result.status.max_rss_kb);
     largest_job_kb_ = std::max(largest_job_kb_, result.status.max_rss_kb);
+    if (result.status.max_rss_kb > 0) size_known_ = true;
+    if (result.over_memory) ++stats.over_memory;
     stats.perf += result.status.perf;
     results_.push_back(std::move(result));
     ++done;
   };
 
   for (;;) {
+    waiting_for_size = false;
     pause_or_continue();
     while (!interrupted_ && !stats.abandoned && !stats.stopped_early && next < job_ids.size() &&
-           running < room() && paused_count() == 0) {
+           running < room() && paused_count() == 0 && size_allows_start()) {
       const size_t slot = static_cast<size_t>(
           std::find_if(slots.begin(), slots.end(), [](const auto& s) { return !s.has_value(); }) - slots.begin());
       const size_t job = job_ids[next++];
@@ -300,17 +409,19 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     if (running == 0) break;
 
     epoll_event events[32];
-    const int n = epoll_wait(epoll_fd_.get(), events, 32, -1);
+    const int n = epoll_wait(epoll_fd_.get(), events, 32, waiting_for_size ? 20 : -1);
     if (n < 0) {
       if (errno == EINTR) continue;
       throw errno_error("epoll_wait");
     }
+    if (n == 0) measure_jobs();
     for (int i = 0; i < n; ++i) {
       const uint64_t tag = events[i].data.u64;
       if (tag == kTagSignal) {
         on_signal(slots);
       } else if (tag == kTagTimer) {
         on_tick(slots);
+        measure_jobs();
         heed_pressure();
       } else {
         auto& slot = slots[tag - kTagSlotBase];
@@ -329,7 +440,13 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
         const bool stopped = interrupted_ || slot->timed_out || slot->abandoned;
         if (stopped) kill_job(*slot);
         result.status = reap(slot->child);
-        if (!slot->cgroup_dir.empty()) opts_.cgroup->remove_job(slot->cgroup_dir, stopped);
+        // A job of several processes is larger than its largest process, which is all
+        // that the kernel's own accounting for an exited child gives.
+        result.status.max_rss_kb = std::max(result.status.max_rss_kb, slot->peak_kb);
+        if (!slot->cgroup_dir.empty()) {
+          result.over_memory = opts_.job_memory_limit_kb > 0 && SweepCgroup::killed_for_memory(slot->cgroup_dir);
+          opts_.cgroup->remove_job(slot->cgroup_dir, stopped || result.over_memory);
+        }
         slot.reset();
         --running;
         if (cut_short && result.status.term_signal == SIGKILL) {

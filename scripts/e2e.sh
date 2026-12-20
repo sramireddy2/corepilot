@@ -441,7 +441,10 @@ echo "== a machine busy with other work"
 if [ "$ncpu" -ge 4 ]; then
   half=$((ncpu / 2))
   everywhere=$(grep Cpus_allowed_list /proc/self/status | cut -f2)
-  job_file where 'grep Cpus_allowed_list /proc/self/status | cut -f2'
+  # The jobs stay a moment, so that both run at the same time and each has a place of its
+  # own: where a job's memory is measured, the second starts once the first has shown its
+  # size, and a job that was over at once would be gone by then.
+  job_file where 'grep Cpus_allowed_list /proc/self/status | cut -f2; sleep 0.5'
   where() {  # where LOAD [OPTIONS]: a 2-job sweep told that LOAD CPUs are in use by others
     rm -rf "$W/logs"
     COREPILOT_OTHER_LOAD=$1 $B sweep --jobs "$W/where.json" --mode fixed --workers 2 --threads 1 --no-learn \
@@ -538,6 +541,36 @@ if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
   sleep 1
   is "if corepilot is killed outright, nothing its jobs started survives" "$(pgrep -fc 'sleep 27182')" 0
   left=$(pgrep -f 'sleep 27182'); [ -n "$left" ] && kill $left 2>/dev/null
+
+  # A limit on each job's memory: the job that needs more is stopped, the others run.
+  printf '{"jobs": ["%s --mode mem --work 2 --mem-mb 200", "true", "true", "true"]}\n' "$BURN" > "$W/greedy.json"
+  out=$($B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 64M --no-learn --log-dir none --report "$W/greedy-report.json" 2>&1); code=$?
+  is "a job that needs more than --job-memory fails the sweep" $code 1
+  has "the limit is announced" "$out" '^memory limit: a job that needs more than 64(\.0)? MiB is stopped'
+  has "the job is named, with the reason" "$out" '1 of them needed more than the 64(\.0)? MiB a job may use \(--job-memory\) and was stopped: 0$'
+  has "and the other jobs run" "$out" 'finished 4 of 4 jobs .*3 ok, 1 failed'
+  if python3 -c "
+import json
+jobs = {j['index']: j for j in json.load(open('$W/greedy-report.json'))['jobs']}
+assert jobs[0].get('over_memory') is True and not jobs[0]['ok'], jobs[0]
+assert all(jobs[i]['ok'] and 'over_memory' not in jobs[i] for i in (1, 2, 3)), jobs
+" 2>"$W/err"; then ok "the JSON report marks it"; else bad "the JSON report marks it" "$(cat "$W/err")"; fi
+  out=$($B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 1G --no-learn --log-dir none 2>&1); code=$?
+  is "under a limit that is high enough every job runs" $code 0
+  out=$($B sweep --jobs "$W/greedy.json" --job-memory 64M --no-cgroup --no-learn --log-dir none 2>&1); code=$?
+  is "--job-memory with --no-cgroup is a usage error" $code 2
+  has "which says why" "$out" 'cannot be used with --no-cgroup'
+  out=$($B sweep --jobs "$W/greedy.json" --job-memory lots --no-learn --log-dir none 2>&1); code=$?
+  is "a size without a number is a usage error" $code 2
+
+  # A first-time sweep at a fixed shape, short of memory: one job is started and measured
+  # before the rest, so no more run at once than fit and nothing is pushed out to swap.
+  printf '{"name": "blind-jobs-%s", "jobs": [{"cmd": "%s --mode mem --work 2 --mem-mb 150", "repeat": 16}]}\n' "$$" "$BURN" > "$W/blind.json"
+  out=$(systemd-run --user --scope -q -p Delegate=yes -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/blind.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1); code=$?
+  is "a first-time sweep of jobs too big to run eight at once exits 0" $code 0
+  has "one job is measured before the rest, and no more run at once than fit" "$out" '^memory: the largest job so far used [0-9.]+ MiB and [0-9.]+ MiB was free when the sweep started: at most 2 jobs at once'
+  hasnt "so the kernel never reports them short of memory" "$out" '^memory pressure:'
+  has "and every job runs" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
 
   out=$(systemd-run --user --scope -q -p Delegate=yes "$PWD/${BUILD:-build}/unit_tests" cgroup 2>&1)
   has "the unit tests of this pass inside a delegated group" "$out" '[0-9]+ tests, [0-9]+ checks, 0 failed'

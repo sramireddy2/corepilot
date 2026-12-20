@@ -118,8 +118,47 @@ memory: this sweep's jobs used up to 304.1 MiB the last time and 799.8 MiB is fr
 An adaptive sweep learns it from its first trial, which is a single job, and drops the
 shapes that would not fit before trying them. What is left blind is the first wave of a
 sweep seen for the first time that explores nothing (fixed mode, or too few jobs to
-compare shapes): there the next paragraph is the safety net. Jobs already running are
-never paused on this estimate, only on real pressure.
+compare shapes).
+
+Where each job has a control group (below), that wave is not blind either, because a
+job's memory is read while it runs, every tenth of a second:
+
+- A sweep whose jobs' size is not known starts one job and lets the others wait for it.
+  They start once it has stopped growing for a fifth of a second, or once there is room
+  for all of them even if each came to twice what the first holds, or to what it would
+  hold after another second of growing at its present rate; after three seconds they
+  start whatever it does. With memory to spare the wait is a few hundredths of a second,
+  once in a sweep; a first job that does nothing at first (it sleeps, or waits for a
+  disk) holds the others for up to a second.
+- What running jobs hold counts towards the largest job seen, so the number that fit is
+  known before any has finished.
+- If the running jobs together come to hold more than 85% of what was free, because they
+  grew later, the newest are paused until there is room, before the kernel has to swap:
+
+  ```
+  memory: the running jobs came to hold more than 85% of the 799.7 MiB that was free; the newest were paused 6 times until there was room (--no-pressure keeps them)
+  ```
+
+- A job made of several processes is measured whole. Without groups its size is that of
+  its largest process, which is all the kernel reports of a child that has exited.
+
+Without control groups, jobs already running are never paused on an estimate, only on
+real pressure: there the next paragraph is the safety net for that first wave.
+
+**A limit for each job.** `--job-memory SIZE` (`500M`, `2G`, ...) sets a hard limit on
+what one job may use, swap not included. A job that needs more is killed by the kernel,
+alone and whole, and counts as failed; the others are not disturbed:
+
+```
+memory limit: a job that needs more than 64 MiB is stopped and counts as failed (--job-memory)
+...
+failed jobs: 0
+  1 of them needed more than the 64 MiB a job may use (--job-memory) and was stopped: 0
+```
+
+The report marks such a job with `"over_memory": true`. The limit needs the control
+groups below, and a sweep that cannot have them refuses the flag rather than run without
+the limit. CorePilot sets no limit by itself.
 
 **Running short of memory.** Jobs that do not fit in memory together get next to nothing
 done: the kernel spends its time moving their pages to swap and back. While a wave runs,
@@ -152,7 +191,7 @@ group (cgroup v2) of its own, and says so:
 control groups: each job runs in a group of its own, so it is paused and stopped whole, and pressure is read for the jobs alone (--no-cgroup turns this off)
 ```
 
-Three things follow. Pressure is read for the sweep's jobs alone, so another program
+Besides a job's memory being measured and limited (above), three things follow. Pressure is read for the sweep's jobs alone, so another program
 swapping on the same machine does not make the sweep run fewer jobs (it did: see
 [Measured on this machine](#measured-on-this-machine)). A job is paused by freezing its
 group, which catches every process it started and which the job can neither see nor
@@ -661,7 +700,9 @@ The same jobs once CorePilot also went by the size of a finished job, 48 or 24 o
 
 So the cost of starting too many is avoided wherever a job's size is known before many
 start: in any sweep that explores, and in any sweep that has run before. It is still paid
-once by a first-time sweep at a fixed shape. The rest of this section is about that case.
+once by a first-time sweep at a fixed shape whose jobs have no control groups (with them
+it is not: see "Measuring a job while it runs" below). The rest of this section is about
+that case.
 
 Left alone, the eight jobs keep each other from finishing. With the limit lowered and the
 running jobs paused, everything finishes, at three to five times the cost of having
@@ -694,7 +735,36 @@ Does it change anything when the sweep's own jobs are short of memory? The 24 jo
 300 MB under the 800 MB limit again, 8 at once, first time: 56.6 s and 62 s with signals
 and the machine's readings, 59.6 s and 56.1 s with groups, the freezer and the jobs' own
 readings. No difference: the group's readings set off the same response, and the cost is
-still the pages pushed out in the first second.
+still the pages pushed out in the first second. What does make a difference there is not
+starting the eight together:
+
+**Measuring a job while it runs.** The same 24 jobs of 300 MB under the 800 MB limit, a
+sweep seen for the first time, told to run 8 at once:
+
+| | Time for 24 jobs |
+|---|---|
+| Each job in a group: one is started and measured, then two at a time | 11.2 s, 12.8 s, 12.6 s, 12.3 s, 13.0 s, 13.2 s; nothing stalled, nothing paused |
+| No groups: all eight start, then pressure control | 46.1 s, 47.6 s |
+| Told to run 2 at once, which is what fits | 12.7 s, 13.0 s |
+
+So the first wave of a first-time sweep now costs what it would have cost had the right
+number been given. Three things were learnt on the way. Pausing cannot do this alone: one
+of these jobs holds 276 MB 78 ms after it starts, so eight started together are past the
+limit before the first reading. A job read too soon says nothing: in one run the first
+job was read 20 and 40 ms after a cold start, held next to nothing yet, the other seven
+were let go, and the sweep took 33.9 s; since then a job's size is believed only once it
+has used a twentieth of a second of CPU time or is a second old. And moving a new process
+into its group cost about 20 ms each time jobs were started (the kernel waits for every
+CPU to pass a quiet point); jobs are now born in their group instead.
+
+What it costs where memory is plentiful: nothing that could be measured for jobs that
+start working at once (400 jobs that do nothing: 0.25 to 1.07 s with groups, 0.29 to
+0.90 s without, run in turns). A sweep whose first job does nothing at first waits for it,
+for a second at most: 64 jobs of `sleep 0.2`, 8 at once, took 1.86 to 1.88 s with groups
+and 1.65 s without, the first of them running alone.
+
+`--job-memory 64M` on four jobs, one of which needs 200 MB: that one was stopped by the
+kernel and named, the other three ran, in 0.1 s all told.
 
 To repeat the sweeps (any Python with the three libraries will do):
 
@@ -721,8 +791,10 @@ dropped and a sweep that comes back starts no more jobs at once than fit, failur
 timeouts, that Ctrl-C leaves no process
 behind, and what control groups add: that a sweep moves itself into a scope but never out
 of a group with limits on it, that a timed-out job takes along a process that had left
-its process group (and that without groups it does not), and that nothing the jobs
-started survives corepilot being killed with SIGKILL. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
+its process group (and that without groups it does not), that nothing the jobs
+started survives corepilot being killed with SIGKILL, that a job over `--job-memory` is
+stopped alone and named, and that a first-time sweep of jobs too big to run eight at once
+measures one before starting the rest. Checks that need something the machine lacks are reported as skipped. `PYTHON_TF`
 names a Python that can import TensorFlow, which usually needs an environment of its own;
 `RSCRIPT`, `JULIA`, `JAVA` and `CARGO` say where those are when they are not on `PATH`.
 
@@ -792,14 +864,15 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | A control group for each job | Works where systemd runs a user's units and the kernel has cgroup v2 with `cgroup.kill` (Linux 5.14); tested here under WSL2 with systemd 255, in the suites and with real jobs (see [Measured on this machine](#measured-on-this-machine)). **Not tested:** a login session on a native Linux machine (there it is used only if the user lingers), a `Delegate=yes` system service, older systemd. Without any of these a sweep works as before |
 | Adaptive sweep, grid, fixed | Works |
 | Skipping shapes that cannot catch up | Works, and saves little here: see [Measured on this machine](#measured-on-this-machine) |
-| No more jobs at once than fit in free memory | Works from the first finished job on, and from the start for a sweep that has run before or that explores; tested with real jobs inside a memory-limited systemd scope. A first-time sweep at a fixed shape still starts blind |
+| No more jobs at once than fit in free memory | Works from the first finished job on, and from the start for a sweep that has run before or that explores; tested with real jobs inside a memory-limited systemd scope. A first-time sweep at a fixed shape starts blind only where its jobs have no control groups |
+| Measuring a job's memory while it runs, and `--job-memory` | Works where each job has a control group and the user's groups may account for memory (tested as that row says, with real jobs and in the suites). The first job is measured before the rest start; a job that takes more than a second or so to show its size is not caught that way, only by the pausing that follows. **Not tested:** jobs that grow slowly over many seconds, and the whole machine short of memory |
 | Fewer jobs at once under memory pressure | Works on a kernel with pressure stall information; tested with real jobs made to swap inside a memory-limited systemd scope (see [Measured on this machine](#measured-on-this-machine)), and in the suites against stand-in pressure files. **Not tested** with the whole machine short of memory, nor with jobs that react badly to being paused |
 | Per-command thread learning (`run`) | Works |
 | Profile store | Tab-separated log in `~/.local/share/corepilot/profiles.tsv` |
 
-Not built yet: choosing shapes by energy (it is measured and reported only), limits of
-its own on a job's group (each job has a group, but CorePilot sets no memory or CPU limit
-on it), the terminal dashboard, SQLite as the
+Not built yet: choosing shapes by energy (it is measured and reported only), a CPU limit
+for each job, measuring a job's memory as it runs where it has no control group, the
+terminal dashboard, SQLite as the
 store, a CMake build, and reacting to hardware counters (they are reported, not yet used
 to choose shapes).
 

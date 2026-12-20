@@ -17,6 +17,7 @@
 // drop the limits.
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,6 +92,19 @@ class SweepCgroup {
   // Kills every process in the group (Linux 5.14 and newer).
   static bool kill_all(const std::string& job_dir);
 
+  // Whether the jobs' groups count their own memory, which the next three need.
+  bool accounts_memory() const { return accounts_memory_; }
+  // What a job holds now that cannot simply be dropped: anonymous and shared memory, and
+  // what of it has been moved to swap. In kB; negative if it cannot be read.
+  static long memory_kb(const std::string& job_dir);
+  // CPU time the job has used so far, in microseconds; negative if it cannot be read.
+  static long long cpu_usec(const std::string& job_dir);
+  // A hard limit on a job's memory, with no swap to fall back on: a job that needs more
+  // is killed whole by the kernel, and only that job.
+  static bool limit_memory(const std::string& job_dir, uint64_t limit_kb);
+  // Whether the kernel killed the job for going over its limit.
+  static bool killed_for_memory(const std::string& job_dir);
+
  private:
   SweepCgroup() = default;
   void remove_leftovers();
@@ -103,6 +117,7 @@ class SweepCgroup {
 
   std::string base_, dir_, supervisor_dir_, jobs_dir_;
   bool enabled_memory_at_base_ = false;
+  bool accounts_memory_ = false;
   size_t next_job_ = 0;
   pid_t watchdog_ = -1;
   int watchdog_fd_ = -1;

@@ -69,7 +69,29 @@ Child spawn(const SpawnSpec& spec) {
   }
 
   const pid_t parent = getpid();
-  const pid_t pid = fork();
+  // Where the kernel can do it (clone3 with CLONE_INTO_CGROUP, Linux 5.7), the process is
+  // born in its control group. Moving it there afterwards works everywhere but makes the
+  // kernel wait until every CPU has passed a quiet point: measured, it added about 20 ms
+  // each time a sweep started jobs.
+  pid_t pid = -1;
+  bool born_in_cgroup = false;
+#ifdef SYS_clone3
+  if (!spec.cgroup_dir.empty()) {
+    const UniqueFd group(open(spec.cgroup_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (group.valid()) {
+      struct {
+        uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size,
+            cgroup;
+      } args{};
+      args.flags = 0x200000000ULL;  // CLONE_INTO_CGROUP
+      args.exit_signal = SIGCHLD;
+      args.cgroup = static_cast<uint64_t>(group.get());
+      pid = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+      born_in_cgroup = pid >= 0;
+    }
+  }
+#endif
+  if (pid < 0) pid = fork();
   if (pid < 0) throw errno_error("fork");
 
   if (pid == 0) {
@@ -122,7 +144,7 @@ Child spawn(const SpawnSpec& spec) {
   child.pidfd.reset(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
   // Into its control group while it is still waiting for the go-ahead, so that whatever
   // it starts is born there.
-  if (!spec.cgroup_dir.empty()) child.in_cgroup = SweepCgroup::attach(spec.cgroup_dir, pid);
+  if (!spec.cgroup_dir.empty()) child.in_cgroup = born_in_cgroup || SweepCgroup::attach(spec.cgroup_dir, pid);
   if (spec.attach_perf) child.perf = PerfCounters::attach(pid);
 
   child.start_s = monotonic_seconds();

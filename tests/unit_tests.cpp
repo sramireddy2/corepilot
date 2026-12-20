@@ -1724,6 +1724,63 @@ TEST(cgroup_jobs_are_paused_and_stopped_whole) {
       CHECK(s.succeeded == 8 && s.failed == 0);
       CHECK(s.paused >= 1 && s.fewest_at_once >= 1 && s.fewest_at_once <= 3);
     }
+    // A job's memory, read from its group while it runs. Each of these jobs holds some
+    // tens of megabytes in a shell variable for a little over half a second.
+    CHECK(group->accounts_memory());
+    const std::string big = "x=$(head -c 40000000 /dev/zero | tr '\\0' a); sleep 0.6";
+    {
+      // Jobs of unknown size and room for two at the most: one is started and measured
+      // before the others, so they are never all running together.
+      const JobSet jobs = sleep_jobs(4, big);
+      ExecOptions tight = opts;
+      tight.memory_free_kb = 140'000;
+      Executor exec(topo, jobs, tight);
+      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 4 && s.failed == 0);
+      CHECK(exec.largest_job_kb() >= 30'000);
+      CHECK(s.max_rss_kb >= 30'000);
+      CHECK(s.memory_fit >= 1 && s.memory_fit <= 3);
+      CHECK(s.wall_s >= 1.1);  // all four at once would take about 0.8 s
+    }
+    {
+      // A remembered size that is far too small lets all four start; when they grow past
+      // what fits, the newest are paused, and all of them finish.
+      const JobSet jobs = sleep_jobs(4, big);
+      ExecOptions wrong = opts;
+      wrong.memory_free_kb = 140'000;
+      wrong.expected_job_kb = 1'000;
+      Executor exec(topo, jobs, wrong);
+      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 4 && s.failed == 0);
+      CHECK(s.paused_for_use >= 1);
+    }
+    {
+      // With the same room and plenty of it, nothing waits and nothing is paused.
+      const JobSet jobs = sleep_jobs(4, big);
+      ExecOptions roomy = opts;
+      roomy.memory_free_kb = 8'000'000;
+      Executor exec(topo, jobs, roomy);
+      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 4 && s.paused_for_use == 0 && s.memory_fit == 0);
+      CHECK(s.wall_s < 1.6);
+    }
+    {
+      // A hard limit on each job: the two that need more are killed, alone.
+      JobSet jobs;
+      jobs.name = "test";
+      for (const std::string& command : {big, std::string("true"), big, std::string("sleep 0.1")}) {
+        jobs.jobs.push_back(Job{{"/bin/sh", "-c", command}, command});
+      }
+      ExecOptions limited = opts;
+      limited.job_memory_limit_kb = 16'000;
+      Executor exec(topo, jobs, limited);
+      const WaveStats s = exec.run_wave({2, 1}, all_ids(jobs), "test");
+      CHECK(s.succeeded == 2 && s.failed == 2 && s.over_memory == 2);
+      for (const JobResult& r : exec.results()) {
+        const bool greedy = r.job == 0 || r.job == 2;
+        CHECK(r.over_memory == greedy && r.ok() == !greedy);
+      }
+    }
     {
       // With no stand-in, pressure is read from the jobs' own group.
       const JobSet jobs = sleep_jobs(2, "sleep 0.05");

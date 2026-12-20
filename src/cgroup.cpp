@@ -230,6 +230,8 @@ std::unique_ptr<SweepCgroup> SweepCgroup::create(const std::string& base, std::s
   // counters are used, which is good enough.
   g->enabled_memory_at_base_ = write_file(base + "/cgroup.subtree_control", "+memory");
   write_file(g->dir_ + "/cgroup.subtree_control", "+memory");
+  // And for each job's group, so that a job's memory can be read and limited.
+  g->accounts_memory_ = write_file(g->jobs_dir_ + "/cgroup.subtree_control", "+memory");
 
   int fds[2] = {-1, -1};
   if (pipe2(fds, O_CLOEXEC) == 0) {
@@ -302,5 +304,53 @@ bool SweepCgroup::freeze(const std::string& job_dir, bool frozen) {
 }
 
 bool SweepCgroup::kill_all(const std::string& job_dir) { return write_file(job_dir + "/cgroup.kill", "1"); }
+
+long SweepCgroup::memory_kb(const std::string& job_dir) {
+  std::ifstream stat(job_dir + "/memory.stat");
+  if (!stat) return -1;
+  unsigned long long bytes = 0, in_both = 0, value = 0;
+  int found = 0;
+  for (std::string key; found < 3 && stat >> key >> value;) {
+    if (key == "anon" || key == "shmem") {
+      bytes += value;
+      ++found;
+    } else if (key == "swapcached") {
+      in_both = value;  // in memory and in swap at once: counted on both sides
+      ++found;
+    }
+  }
+  if (found == 0) return -1;
+  if (std::ifstream swap(job_dir + "/memory.swap.current"); swap >> value) bytes += value;
+  return static_cast<long>((bytes > in_both ? bytes - in_both : bytes) / 1024);
+}
+
+long long SweepCgroup::cpu_usec(const std::string& job_dir) {
+  std::ifstream stat(job_dir + "/cpu.stat");
+  std::string key;
+  long long value = 0;
+  while (stat >> key >> value) {
+    if (key == "usage_usec") return value;
+  }
+  return -1;
+}
+
+bool SweepCgroup::limit_memory(const std::string& job_dir, uint64_t limit_kb) {
+  if (!write_file(job_dir + "/memory.max", std::to_string(limit_kb * 1024))) return false;
+  // Without these the job would first be slowed to a crawl against its limit, its pages
+  // going to swap and back, and then lose one process at a time.
+  write_file(job_dir + "/memory.swap.max", "0");
+  write_file(job_dir + "/memory.oom.group", "1");
+  return true;
+}
+
+bool SweepCgroup::killed_for_memory(const std::string& job_dir) {
+  std::ifstream events(job_dir + "/memory.events");
+  std::string key;
+  unsigned long long value = 0;
+  while (events >> key >> value) {
+    if (key == "oom_kill") return value > 0;
+  }
+  return false;
+}
 
 }  // namespace corepilot
