@@ -429,10 +429,18 @@ if out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/
   has "and every job runs" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
   # The same sweep again, told to run eight at once: it remembers how big its jobs were.
   out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/big.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1)
-  has "a sweep that comes back remembers the size of its jobs" "$out" "^memory: this sweep's jobs used up to [0-9.]+ MiB the last time and [0-9.]+ MiB is free: 2 jobs at once would fit"
-  has "and starts no more at once than fit" "$out" '^memory: the largest job so far used [0-9.]+ MiB .* at most 2 jobs at once'
+  has "a sweep that comes back remembers the size of its jobs" "$out" "^memory: a typical job of this sweep used [0-9.]+ MiB the last time and [0-9.]+ MiB is free: 2 jobs at once would fit"
+  has "and starts no more at once than fit" "$out" '^memory: a typical job used [0-9.]+ MiB, .* as few as 2 jobs at once'
   hasnt "so it is not stalled either" "$out" '^memory pressure:'
   has "and runs every job" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
+  # One job of 300 MB among small ones: it does not set how many of them run at once, and
+  # what is remembered is the size of the many.
+  printf '{"name": "one-huge", "jobs": [{"cmd": "%s --mode mem --work 2 --mem-mb 20", "repeat": 4}, {"cmd": "%s --mode mem --work 2 --mem-mb 300"}, {"cmd": "%s --mode mem --work 2 --mem-mb 20", "repeat": 19}]}\n' "$PWD/$BURN" "$PWD/$BURN" "$PWD/$BURN" > "$W/onehuge.json"
+  for time in first second; do
+    out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/onehuge.json" --mode fixed --workers 8 --threads 1 --log-dir none 2>&1)
+    has "one huge job among small ones, $time time: every job runs" "$out" 'finished 24 of 24 jobs .*24 ok, 0 failed'
+    hasnt "and it does not set how many fit" "$out" '^memory: .*jobs? at once would fit'
+  done
 else
   skipped "jobs that would not all fit in memory" "cannot start a systemd user scope here"
 fi
@@ -568,14 +576,14 @@ assert all(jobs[i]['ok'] and 'over_memory' not in jobs[i] for i in (1, 2, 3)), j
   printf '{"name": "blind-jobs-%s", "jobs": [{"cmd": "%s --mode mem --work 2 --mem-mb 150", "repeat": 16}]}\n' "$$" "$BURN" > "$W/blind.json"
   out=$(systemd-run --user --scope -q -p Delegate=yes -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/blind.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1); code=$?
   is "a first-time sweep of jobs too big to run eight at once exits 0" $code 0
-  has "one job is measured before the rest, and no more run at once than fit" "$out" '^memory: the largest job so far used [0-9.]+ MiB and [0-9.]+ MiB was free when the sweep started: at most 2 jobs at once'
+  has "one job is measured before the rest, and no more run at once than fit" "$out" '^memory: a typical job used [0-9.]+ MiB, the largest [0-9.]+ MiB, and [0-9.]+ MiB was free when the sweep started: as few as 2 jobs at once'
   hasnt "so the kernel never reports them short of memory" "$out" '^memory pressure:'
   has "and every job runs" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
   # The same where the jobs have no groups: their memory is read from /proc.
   out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/blind.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1); code=$?
   is "without control groups it exits 0 too" $code 0
   hasnt "really without them" "$out" '^control groups:'
-  has "there too one job is measured before the rest" "$out" '^memory: the largest job so far used [0-9.]+ MiB and [0-9.]+ MiB was free when the sweep started: at most 2 jobs at once'
+  has "there too one job is measured before the rest" "$out" '^memory: a typical job used [0-9.]+ MiB, .* as few as 2 jobs at once'
   hasnt "and the kernel never reports them short of memory" "$out" '^memory pressure:'
   has "and there too every job runs" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
 

@@ -3,6 +3,7 @@
 // pidfds (job exits), a signalfd (Ctrl-C, SIGTERM, SIGHUP) and a timerfd (timeouts, progress).
 
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
@@ -33,9 +34,14 @@ enum class PinMode {
 // The CPU sets jobs of this shape would be confined to, after applying the pin mode.
 Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin);
 
-// How many jobs fit in `free_kb` of memory at once, going by the largest job seen, with
-// 15% kept back because the next job may be larger. At least one; 0 if either is unknown.
-int jobs_that_fit(uint64_t free_kb, long largest_job_kb);
+// How many jobs of this size fit in `free_kb` of memory at once, with 15% kept back
+// because the next job may be larger. At least one; 0 if either is unknown.
+int jobs_that_fit(uint64_t free_kb, long job_kb);
+
+// The size to expect of the next job, given those of others: three quarters of them were
+// no larger. So a few huge jobs among many small ones do not set it, and in a sweep where
+// large ones are common it is that of a large one. 0 if there are none.
+long typical_job_size(std::vector<long> sizes_kb);
 
 // The environment a job runs with: the job file's own variables, then the thread counts
 // and runtime policies for this shape.
@@ -101,7 +107,7 @@ struct WaveStats {
   double energy_j = -1;             // energy used during the wave; negative if not measured
   int fewest_at_once = 0;           // lowest limit on jobs at once set for memory pressure; 0 if never lowered
   int paused = 0;                   // times a running job was paused to get down to that limit
-  int memory_fit = 0;               // jobs at once that fit in memory, if that held this wave back; else 0
+  int memory_fit = 0;               // if memory held this wave back, the fewest jobs at once it did so at; else 0
   double memory_stall = 0;          // largest share of an interval with tasks stalled on memory
   int paused_for_use = 0;           // times a running job was paused because the jobs' measured memory outgrew what was free
   size_t over_memory = 0;           // jobs killed for needing more than the limit on a job's memory
@@ -136,12 +142,15 @@ class Executor {
   // How later waves place their jobs.
   void set_pin(PinMode pin) { opts_.pin = pin; }
 
-  // The most memory any job so far has used or, still running, been seen to hold, and how
-  // many such jobs fit at once (0 while that or the free memory is unknown).
+  // The most memory any job so far has used or, still running, been seen to hold.
   long largest_job_kb() const { return largest_job_kb_; }
-  int memory_fit() const {
-    return jobs_that_fit(opts_.memory_free_kb, largest_job_kb_ > 0 ? largest_job_kb_ : opts_.expected_job_kb);
+  // The size to expect of a job, going by the last ones that finished (or, before any has,
+  // by an earlier sweep), and how many such jobs fit at once; 0 while unknown.
+  long typical_job_kb() const {
+    return finished_kb_.empty() ? opts_.expected_job_kb
+                                : typical_job_size({finished_kb_.begin(), finished_kb_.end()});
   }
+  int memory_fit() const { return jobs_that_fit(opts_.memory_free_kb, typical_job_kb()); }
 
   // Where pressure is read: the stand-in directory if one is set, else the jobs' control
   // group if there is one, else the whole machine.
@@ -173,6 +182,7 @@ class Executor {
     double rate_kb_s = 0;    // how fast it grew between the last two readings
     long steady_from_kb = -1;  // what it held when it last grew noticeably,
     double steady_since = 0;   // and when that was
+    bool settled = false;      // it has shown its size and stopped growing
   };
 
   // Whether the memory of running jobs is read as they run.
@@ -205,6 +215,7 @@ class Executor {
   double last_energy_sample_s_ = 0;
   std::optional<MemoryGovernor> governor_;  // one for all waves: a lowered limit carries over
   long largest_job_kb_ = 0;
+  std::deque<long> finished_kb_;  // sizes of the last jobs that finished (kSizesKept of them)
   // Whether a job's size is known well enough to start as many as fit: one has finished,
   // the size is remembered, or a running one has stopped growing. Until then, where jobs
   // can be measured as they run, one is started first and the rest wait for it.

@@ -100,23 +100,32 @@ started, without them processes a job had forked can survive.
 
 **Fitting in memory.** Before any job runs, CorePilot notes how much memory is free: what
 the kernel reports as available, or less if a cgroup's limit (`memory.max`, or the soft
-`memory.high`) leaves less once the group's own anonymous memory is taken off. As soon as
-one job has finished, its peak memory is known, and from then on no more jobs are started
-at once than fit in 85% of what was free:
+`memory.high`) leaves less once the group's own anonymous memory is taken off. Another job
+is started only if what the running ones hold and a job of the usual size fit together in
+85% of what was free:
 
 ```
-memory: the largest job so far used 304.1 MiB and 799.8 MiB was free when the sweep started: at most 2 jobs at once from here on (--no-pressure keeps them)
+memory: a typical job used 304.1 MiB, the largest 304.1 MiB, and 799.8 MiB was free when the sweep started: as few as 2 jobs at once, so that they fit (--no-pressure starts them all)
 ```
 
-The size is stored with the sweep's measurements, so a sweep that comes back (same
-`name`) starts from it and never runs more at once than fit, even in fixed mode:
+The usual size is one that three quarters of the last eight finished jobs and of those now
+running did not exceed. So one huge job among many small ones holds the others back only
+while it runs, and in a sweep written in order of size the estimate keeps up. A running
+job counts for the most it has held; one that has outgrown the usual size and is still
+growing counts for twice that. Where the largest job seen would not fit several times
+over, jobs are started a tenth of a second apart, so that a second huge one is noticed
+while it is alone.
+
+The usual size is stored with the sweep's measurements, so a sweep that comes back (same
+`name`) starts from it, even in fixed mode:
 
 ```
-memory: this sweep's jobs used up to 304.1 MiB the last time and 799.8 MiB is free: 2 jobs at once would fit
+memory: a typical job of this sweep used 304.1 MiB the last time and 799.8 MiB is free: 2 jobs at once would fit
 ```
 
 An adaptive sweep learns it from its first trial, which is a single job, and drops the
-shapes that would not fit before trying them. What is left blind is the first wave of a
+shapes that would not fit before trying them (for good: if that first job happens to be
+the one huge one, only shapes that fit its size are tried). What is left blind is the first wave of a
 sweep seen for the first time that explores nothing (fixed mode, or too few jobs to
 compare shapes).
 
@@ -131,8 +140,7 @@ of a second:
   once in a sweep; a first job that does nothing at first (it sleeps, or waits for a
   disk) holds the others for about a second, because until then holding little says
   nothing about its size.
-- What running jobs hold counts towards the largest job seen, so the number that fit is
-  known before any has finished.
+- What running jobs hold counts, so the number that fit is known before any has finished.
 - If the running jobs together come to hold more than 85% of what was free, because they
   grew later, the newest are paused until there is room, before the kernel has to swap:
 
@@ -769,6 +777,23 @@ adding up what each process says it holds is wrong for programs that fork. One p
 holding 400 MB with four forked workers adds up to 2020 MB; the kernel's figures that
 split shared memory add up to 406 MB. They take about 1 ms to read for a process of that
 size, against 0.02 ms, and are read only where a job has more than one sizeable process.
+
+**Jobs of uneven size.** How many fit used to be judged by the largest job ever seen, so
+one huge job slowed the whole rest of its sweep. Both rules under the 800 MB limit, told to
+run 8 at once, each job in a group (same night, two to four runs each except where one
+is given):
+
+| Sweep | By the largest job | By what is running and the usual size |
+|---|---|---|
+| 47 jobs of 50 MB, one of 600 MB | 37.5 s | 12.2 s, 13.0 s |
+| 36 jobs of 50 MB, four of 500 MB, three of those in a row | 24.0 s, 23.6 s, 24.3 s | 18.0 s, 21.9 s, 18.7 s, 21.0 s |
+| 21 jobs, each larger than the last, 40 to 340 MB | 4.0 s, 4.4 s, 3.7 s | 4.4 s, 3.7 s, 3.6 s, 4.4 s |
+| 32 jobs of 100 MB | 6.6 s, 6.4 s, 7.4 s | 7.5 s, 6.9 s, 6.5 s, 6.4 s |
+
+The price is that a huge job is a surprise again each time: several in a row still stalled
+on memory for a moment, which the old rule avoided by running everything one at a time. A
+first version took the usual size from the last 32 jobs and started them all together; it
+needed 9.8 s for the jobs of growing size, because the estimate lagged behind them.
 
 What it costs where memory is plentiful: nothing that could be measured for jobs that
 start working at once (400 jobs that do nothing: 0.25 to 1.07 s with groups, 0.29 to

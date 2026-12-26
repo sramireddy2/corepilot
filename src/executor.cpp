@@ -28,6 +28,12 @@ constexpr double kInterruptGraceS = 3.0;
 constexpr double kTimeoutGraceS = 2.0;
 // How long the jobs of a sweep wait for the first one to show its size, at most.
 constexpr double kSizeWaitS = 3.0;
+// The next job is expected to be like the last this many. Not more: sweeps are often
+// written in order of size, and what was usual long ago is then too small.
+constexpr size_t kSizesKept = 8;
+// Where the largest job seen would not fit twice, a new job has the start to itself for
+// this long, or until it has shown its size.
+constexpr double kStaggerS = 0.1;
 // Reading jobs from /proc looks at every process of the machine and can make the kernel
 // walk page tables. After a reading that took a while, the next one waits this many times
 // as long: at most a fiftieth of one CPU goes into it. While jobs wait for the first one's
@@ -110,10 +116,17 @@ Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin) {
   return p;
 }
 
-int jobs_that_fit(uint64_t free_kb, long largest_job_kb) {
-  if (free_kb == 0 || largest_job_kb <= 0) return 0;
-  const uint64_t fit = free_kb * 85 / 100 / static_cast<uint64_t>(largest_job_kb);
+int jobs_that_fit(uint64_t free_kb, long job_kb) {
+  if (free_kb == 0 || job_kb <= 0) return 0;
+  const uint64_t fit = free_kb * 85 / 100 / static_cast<uint64_t>(job_kb);
   return static_cast<int>(std::clamp<uint64_t>(fit, 1, 1'000'000));
+}
+
+long typical_job_size(std::vector<long> sizes_kb) {
+  if (sizes_kb.empty()) return 0;
+  const auto nth = sizes_kb.begin() + static_cast<std::ptrdiff_t>((sizes_kb.size() * 3 + 3) / 4 - 1);
+  std::nth_element(sizes_kb.begin(), nth, sizes_kb.end());
+  return *nth;
 }
 
 std::vector<std::pair<std::string, std::string>> job_environment(const JobSet& jobs, const AppReport& apps,
@@ -250,8 +263,9 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   // What running jobs hold is read at every tick, from their control groups where they
   // have them and from /proc where not, and three things are done with it.
   //
-  // It counts towards the largest job seen, so the number that fit is known while the
-  // first jobs still run, not only once one has finished.
+  // It decides whether another job is started: what the running ones hold and a job of
+  // the usual size have to fit together. So a huge job holds others back only while it
+  // runs, and how many fit is known while the first jobs still run.
   //
   // A sweep whose jobs' size is not known starts one job and lets the others wait until
   // that one shows its size: a job can reach its full size in less than a tenth of a
@@ -311,7 +325,9 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
           kb > slot->steady_from_kb + slot->steady_from_kb / 20 + 4096) {
         slot->steady_from_kb = kb;
         slot->steady_since = now;
+        slot->settled = false;
       } else if (now - slot->steady_since >= 0.2) {
+        slot->settled = true;
         size_known_ = true;
       }
     }
@@ -343,17 +359,64 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     waiting_for_size = !room_for_all;
     return room_for_all;
   };
-  // What may be started or continued: the pressure limit, and no more than fit in memory
-  // going by the largest job seen. The second never pauses a job by itself.
-  const auto room = [&] {
-    size_t at_once = std::min(slots.size(), limit);
-    if (opts_.fit_to_memory) {
-      if (const int fit = memory_fit(); fit > 0 && static_cast<size_t>(fit) < at_once) {
-        at_once = static_cast<size_t>(fit);
-        if (fit < cfg.workers) stats.memory_fit = stats.memory_fit > 0 ? std::min(stats.memory_fit, fit) : fit;
-      }
+  // What may be started or continued: no more than the pressure limit, and only what fits
+  // in memory beside the running jobs.
+  const auto room = [&] { return std::min(slots.size(), limit); };
+  // The size to expect of a job: like those that finished and those running that have
+  // shown theirs. (Small jobs finish first; the running ones keep the large in view.)
+  const auto expected_size = [&] {
+    const double now = monotonic_seconds();
+    std::vector<long> sizes(finished_kb_.begin(), finished_kb_.end());
+    for (const auto& slot : slots) {
+      if (slot && slot->peak_kb > 0 && shows_its_size(*slot, now)) sizes.push_back(slot->peak_kb);
     }
-    return at_once;
+    const long size = typical_job_size(std::move(sizes));
+    return finished_kb_.empty() ? std::max(size, opts_.expected_job_kb) : size;
+  };
+  // What to set aside for a job that was started: the most it has held, once it has
+  // stopped growing. Until then at least the usual size, and if it has outgrown that,
+  // twice what it holds: there is no telling where it will stop.
+  const auto set_aside = [](const Running& r, long expected) {
+    if (r.settled) return r.peak_kb;
+    if (expected > 0 && r.peak_kb > expected + expected / 4 + 4096) return 2 * r.peak_kb;
+    return std::max(r.peak_kb, expected);
+  };
+  // Whether a job of that size fits beside those running now. One always may run.
+  const auto fits_beside_running = [&](long job_kb, long expected) {
+    if (!measure) return true;
+    uint64_t sum = static_cast<uint64_t>(std::max(job_kb, 0L));
+    size_t others = 0;
+    for (const auto& slot : slots) {
+      if (!slot || slot->paused) continue;
+      ++others;
+      sum += static_cast<uint64_t>(set_aside(*slot, expected));
+    }
+    return others == 0 || sum <= budget_kb;
+  };
+  const auto memory_allows_start = [&] {
+    if (!measure || running == 0) return true;
+    const long expected = expected_size();
+    if (fits_beside_running(expected, expected)) {
+      // It fits if it is of the usual size. Should it and those only just started all be
+      // as large as the largest seen, and not fit then, it waits a moment until they have
+      // shown they are not: several large ones started together are past the limit before
+      // they are first read, one alone is noticed as it grows.
+      const double now = monotonic_seconds();
+      uint64_t sum = static_cast<uint64_t>(largest_job_kb_);
+      bool any_new = false;
+      for (const auto& slot : slots) {
+        if (!slot) continue;
+        const bool is_new = now - slot->child.start_s < kStaggerS && !shows_its_size(*slot, now);
+        any_new = any_new || is_new;
+        sum += static_cast<uint64_t>(is_new ? largest_job_kb_ : set_aside(*slot, expected));
+      }
+      if (!any_new || sum <= budget_kb) return true;
+      waiting_for_size = true;
+      return false;
+    }
+    const int now_running = static_cast<int>(running);
+    stats.memory_fit = stats.memory_fit > 0 ? std::min(stats.memory_fit, now_running) : now_running;
+    return false;
   };
   const auto pause_or_continue = [&] {
     const double now = monotonic_seconds();
@@ -388,13 +451,15 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       ++stats.paused_for_use;
     }
     while (paused > 0 && (stopping || running - paused < room())) {
+      const long expected = expected_size();
       Running* oldest = nullptr;
       for (auto& slot : slots) {
         if (!slot || !slot->paused) continue;
         if (!oldest || slot->child.start_s < oldest->child.start_s) oldest = &*slot;
       }
-      if (!oldest) break;
+      if (!oldest || (!stopping && !fits_beside_running(set_aside(*oldest, expected), expected))) break;
       continue_job(*oldest, now);
+      if (!oldest->settled) oldest->steady_from_kb = -1;  // the time it was paused shows nothing
       --paused;
     }
   };
@@ -407,7 +472,11 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     stats.cpu_s += result.status.user_s + result.status.sys_s;
     stats.max_rss_kb = std::max(stats.max_rss_kb, result.status.max_rss_kb);
     largest_job_kb_ = std::max(largest_job_kb_, result.status.max_rss_kb);
-    if (result.status.max_rss_kb > 0) size_known_ = true;
+    if (result.status.max_rss_kb > 0) {
+      size_known_ = true;
+      finished_kb_.push_back(result.status.max_rss_kb);
+      if (finished_kb_.size() > kSizesKept) finished_kb_.pop_front();
+    }
     if (result.over_memory) ++stats.over_memory;
     stats.perf += result.status.perf;
     results_.push_back(std::move(result));
@@ -418,7 +487,7 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     waiting_for_size = false;
     pause_or_continue();
     while (!interrupted_ && !stats.abandoned && !stats.stopped_early && next < job_ids.size() &&
-           running < room() && paused_count() == 0 && size_allows_start()) {
+           running < room() && paused_count() == 0 && size_allows_start() && memory_allows_start()) {
       const size_t slot = static_cast<size_t>(
           std::find_if(slots.begin(), slots.end(), [](const auto& s) { return !s.has_value(); }) - slots.begin());
       const size_t job = job_ids[next++];

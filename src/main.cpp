@@ -91,7 +91,7 @@ sweep options:
                           even jobs as fast as one running alone could not catch up
   --no-pressure           keep the number of jobs at once whatever memory they need; by
                           default no more are started than fit in the memory that was
-                          free, going by the largest job seen (measured while it runs),
+                          free, going by what the running ones hold and a typical job,
                           the newest are paused if they outgrow that, and while the kernel
                           reports tasks stalled waiting for memory the number is
                           lowered and running jobs beyond it are paused
@@ -985,7 +985,7 @@ int cmd_sweep(Args& args) {
     int most = 0;
     for (const auto& arm : search.arms()) most = std::max(most, arm.cfg.workers);
     if (fits < most) {
-      std::cout << std::format("memory: this sweep's jobs used up to {} the last time and {} is free: {} job{} at once "
+      std::cout << std::format("memory: a typical job of this sweep used {} the last time and {} is free: {} job{} at once "
                                "would fit\n",
                                human_bytes(static_cast<uint64_t>(remembered_kb) * 1024), human_bytes(mem_free_kb * 1024),
                                fits, fits == 1 ? "" : "s");
@@ -1045,14 +1045,15 @@ int cmd_sweep(Args& args) {
     }
     if (s.memory_fit > 0 && s.memory_fit != announced_fit) {
       announced_fit = s.memory_fit;
-      std::cout << std::format("memory: the largest job so far used {} and {} was free when the sweep started: at most "
-                               "{} job{} at once from here on (--no-pressure keeps them)\n",
+      std::cout << std::format("memory: a typical job used {}, the largest {}, and {} was free when the sweep started: "
+                               "as few as {} job{} at once, so that they fit (--no-pressure starts them all)\n",
+                               human_bytes(static_cast<uint64_t>(exec.typical_job_kb()) * 1024),
                                human_bytes(static_cast<uint64_t>(exec.largest_job_kb()) * 1024),
                                human_bytes(mem_free_kb * 1024), s.memory_fit, s.memory_fit == 1 ? "" : "s");
     }
     if (o.learn && s.succeeded > 0 && !exec.interrupted()) {
       store.append(ProfileRecord{"sweep", jobs.name, machine, cfg, s.succeeded, s.wall_s,
-                                 static_cast<long long>(std::time(nullptr)), s.max_rss_kb});
+                                 static_cast<long long>(std::time(nullptr)), exec.typical_job_kb()});
     }
     // Nothing has worked yet after several attempts: the command itself is probably broken.
     if (succeeded == 0 && failed >= std::min<size_t>(3, n)) aborted = true;
@@ -1079,11 +1080,11 @@ int cmd_sweep(Args& args) {
     }
     if (const int fits = exec.memory_fit(); fits > 0) {
       // Keep the jobs running at once inside 85% of the memory that was free, judged by
-      // the largest job so far.
+      // a typical job so far.
       search.prune_workers_above(fits,
                                  std::format("dropped: needs more than 85% of the {} that was free, at {} per job",
                                              human_bytes(mem_free_kb * 1024),
-                                             human_bytes(static_cast<uint64_t>(exec.largest_job_kb()) * 1024)));
+                                             human_bytes(static_cast<uint64_t>(exec.typical_job_kb()) * 1024)));
     }
   }
 

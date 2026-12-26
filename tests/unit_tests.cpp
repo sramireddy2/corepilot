@@ -1269,7 +1269,7 @@ TEST(profile_store_round_trip) {
   store.append({"sweep", "my\tworkload", "m1", {8, 1}, 8, 10.0, 105, 300'000});
   store.append({"sweep", "my\tworkload", "m2", {2, 4}, 2, 10.0, 106, 310'000});
   store.append({"sweep", "other", "m1", {2, 4}, 2, 10.0, 107, 999'000});
-  CHECK(store.all().size() == 8 && store.all()[5].max_rss_kb == 300'000 && store.all()[0].max_rss_kb == 0);
+  CHECK(store.all().size() == 8 && store.all()[5].job_kb == 300'000 && store.all()[0].job_kb == 0);
   CHECK(store.recent_job_kb("sweep", "my\tworkload") == 310'000);
   CHECK(store.recent_job_kb("run", "my\tworkload") == 0);
   for (int i = 0; i < 8; ++i) store.append({"sweep", "my\tworkload", "m1", {8, 1}, 8, 10.0, 110 + i, 200'000});
@@ -1279,7 +1279,7 @@ TEST(profile_store_round_trip) {
     std::ofstream old(store.path(), std::ios::app);
     old << "sweep\tolder\tm1\t4\t2\t4\t10.000000\t90\n";
   }
-  CHECK(store.all().size() == 17 && store.all().back().workload == "older" && store.all().back().max_rss_kb == 0);
+  CHECK(store.all().size() == 17 && store.all().back().workload == "older" && store.all().back().job_kb == 0);
   CHECK(store.summarize("sweep", "older", "m1").size() == 1);
 }
 
@@ -1705,6 +1705,40 @@ void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& op
     CHECK(s.paused_for_use >= 1);
   }
   {
+    // One large job among many small ones holds the others back while it runs, and not
+    // after: one at a time, the small ones alone would take 3.6 s.
+    JobSet jobs;
+    jobs.name = "test";
+    for (int i = 0; i < 13; ++i) {
+      const std::string command = i == 0 ? kBigJob : std::string("sleep 0.3");
+      jobs.jobs.push_back(Job{{"/bin/sh", "-c", command}, command});
+    }
+    ExecOptions tight = opts;
+    tight.memory_free_kb = 60'000;
+    Executor exec(topo, jobs, tight);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 13 && s.failed == 0);
+    CHECK(exec.largest_job_kb() >= 30'000 && exec.typical_job_kb() < 15'000);
+    CHECK(exec.memory_fit() >= 3);
+    CHECK(s.wall_s < 3.6);
+  }
+  {
+    // Large jobs among small ones that are started together, because nothing told them
+    // apart: those that do not fit are paused, and all of them finish.
+    JobSet jobs;
+    jobs.name = "test";
+    for (int i = 0; i < 11; ++i) {
+      const std::string command = i >= 5 && i < 8 ? kBigJob : std::string("sleep 0.1");
+      jobs.jobs.push_back(Job{{"/bin/sh", "-c", command}, command});
+    }
+    ExecOptions tight = opts;
+    tight.memory_free_kb = 60'000;
+    Executor exec(topo, jobs, tight);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 11 && s.failed == 0);
+    CHECK(s.paused_for_use >= 1);
+  }
+  {
     // With the same room and plenty of it, nothing waits and nothing is paused.
     const JobSet jobs = sleep_jobs(4, kBigJob);
     ExecOptions roomy = opts;
@@ -1900,6 +1934,14 @@ TEST(jobs_that_fit_in_memory) {
   CHECK(jobs_that_fit(1000, 426) == 1);
   CHECK(jobs_that_fit(1000, 5000) == 1); // never none
   CHECK(jobs_that_fit(800 * 1024, 300 * 1024) == 2);
+
+  // The size to expect: three quarters of the jobs were no larger.
+  CHECK(typical_job_size({}) == 0);
+  CHECK(typical_job_size({300}) == 300);
+  CHECK(typical_job_size({600, 50}) == 600);          // too few to say which is usual
+  CHECK(typical_job_size({600, 50, 50, 50}) == 50);
+  CHECK(typical_job_size({50, 600, 50, 600}) == 600);  // large ones are common
+  CHECK(typical_job_size({5, 3, 8, 1, 7, 2, 6, 4}) == 6);
 }
 
 TEST(executor_starts_no_more_jobs_than_fit) {
