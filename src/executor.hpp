@@ -136,9 +136,8 @@ class Executor {
   // How later waves place their jobs.
   void set_pin(PinMode pin) { opts_.pin = pin; }
 
-  // The most memory any job so far has used (where jobs have control groups that count
-  // their memory, also what running jobs hold now), and how many such jobs fit at once (0
-  // while that or the free memory is unknown).
+  // The most memory any job so far has used or, still running, been seen to hold, and how
+  // many such jobs fit at once (0 while that or the free memory is unknown).
   long largest_job_kb() const { return largest_job_kb_; }
   int memory_fit() const {
     return jobs_that_fit(opts_.memory_free_kb, largest_job_kb_ > 0 ? largest_job_kb_ : opts_.expected_job_kb);
@@ -166,7 +165,7 @@ class Executor {
     double paused_s = 0;     // time spent paused so far; does not count towards a timeout
     std::string cgroup_dir;  // its control group; empty if it has none
     bool frozen = false;     // paused by freezing that group, not by SIGSTOP
-    long use_kb = -1;        // memory its group holds, as last read; negative if never read
+    long use_kb = -1;        // memory it holds, as last read; negative if never read
     long peak_kb = 0;        // the most it was seen to hold
     double read_s = 0;       // when it was last read
     int readings = 0;        // times it was read while running
@@ -176,9 +175,11 @@ class Executor {
     double steady_since = 0;   // and when that was
   };
 
-  // Whether the memory of running jobs can be read as they run.
-  bool measures_jobs() const {
-    return opts_.fit_to_memory && opts_.memory_free_kb > 0 && opts_.cgroup && opts_.cgroup->accounts_memory();
+  // Whether the memory of running jobs is read as they run.
+  bool measures_jobs() const { return opts_.fit_to_memory && opts_.memory_free_kb > 0; }
+  // Whether this one's is read from its control group; if not, from /proc.
+  bool measured_by_group(const Running& r) const {
+    return !r.cgroup_dir.empty() && opts_.cgroup && opts_.cgroup->accounts_memory();
   }
 
   void pause_job(Running& r);
@@ -209,6 +210,7 @@ class Executor {
   // can be measured as they run, one is started first and the rest wait for it.
   bool size_known_ = false;
   double first_start_s_ = 0;  // when that first job started
+  double proc_read_after_s_ = 0;  // /proc is not read for the jobs' memory before this
 };
 
 }  // namespace corepilot

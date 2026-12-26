@@ -1,5 +1,7 @@
 #include "executor.hpp"
 
+#include "jobtree.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
@@ -7,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <map>
 
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
@@ -25,6 +28,13 @@ constexpr double kInterruptGraceS = 3.0;
 constexpr double kTimeoutGraceS = 2.0;
 // How long the jobs of a sweep wait for the first one to show its size, at most.
 constexpr double kSizeWaitS = 3.0;
+// Reading jobs from /proc looks at every process of the machine and can make the kernel
+// walk page tables. After a reading that took a while, the next one waits this many times
+// as long: at most a fiftieth of one CPU goes into it. While jobs wait for the first one's
+// size it may take half of one: the CPUs the others would use are idle, and every reading
+// put off keeps them so.
+constexpr double kProcReadRest = 49.0;
+constexpr double kProcReadRestWaiting = 1.0;
 
 void epoll_add(int epfd, int fd, uint64_t tag) {
   epoll_event ev{};
@@ -237,8 +247,8 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       limit = static_cast<size_t>(std::max(1, governor.update(now, *reading, active)));
     }
   };
-  // Where each job has a control group that counts its memory, what running jobs hold is
-  // read at every tick, and three things are done with it.
+  // What running jobs hold is read at every tick, from their control groups where they
+  // have them and from /proc where not, and three things are done with it.
   //
   // It counts towards the largest job seen, so the number that fit is known while the
   // first jobs still run, not only once one has finished.
@@ -250,22 +260,39 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
   // first is read every fiftieth of a second. They start once it has not grown for a
   // fifth of a second, or once there is room for all of them even if each came to twice
   // what the first holds, or to what it would hold after another second of growing as
-  // fast as it does now; and after three seconds whatever it does. The second of these
-  // is believed only of a job that has used a twentieth of a second of CPU time or is a
+  // fast as it does now; and after three seconds whatever it does. The first two are
+  // believed only of a job that has used a twentieth of a second of CPU time or is a
   // second old: one that has only just been started holds next to nothing, and says
   // nothing by it (measured: a job read 20 and 40 ms after a cold start let the other
-  // seven go, and the sweep took 34 s instead of 13).
+  // seven go, and the sweep took 34 s instead of 13; jobs that slept for half a second
+  // first were taken for ones that had stopped growing).
   //
   // And if the running jobs together come to hold more than fits, because they grew
   // later, the newest are paused before the kernel starts to swap.
   const bool measure = measures_jobs();
   const uint64_t budget_kb = opts_.memory_free_kb * 85 / 100;
+  const auto shows_its_size = [](const Running& r, double now) {
+    return r.cpu_usec >= 50'000 || now - r.child.start_s >= 1.0;
+  };
   const auto measure_jobs = [&] {
     if (!measure) return;
     const double now = monotonic_seconds();
+    std::vector<pid_t> without_group;
+    for (const auto& slot : slots) {
+      if (slot && !measured_by_group(*slot)) without_group.push_back(slot->child.pid);
+    }
+    std::map<pid_t, JobUse> from_proc;
+    if (!without_group.empty() && now >= proc_read_after_s_) {
+      from_proc = read_job_use(without_group);
+      const double done_s = monotonic_seconds();
+      proc_read_after_s_ = done_s + (done_s - now) * (size_known_ ? kProcReadRest : kProcReadRestWaiting);
+    }
     for (auto& slot : slots) {
-      if (!slot || slot->cgroup_dir.empty()) continue;
-      const long kb = SweepCgroup::memory_kb(slot->cgroup_dir);
+      if (!slot) continue;
+      const bool by_group = measured_by_group(*slot);
+      const auto read = from_proc.find(slot->child.pid);
+      if (!by_group && read == from_proc.end()) continue;
+      const long kb = by_group ? SweepCgroup::memory_kb(slot->cgroup_dir) : read->second.memory_kb;
       if (kb < 0) continue;
       const long before = slot->use_kb;
       const double before_s = slot->read_s;
@@ -275,11 +302,13 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
       largest_job_kb_ = std::max(largest_job_kb_, kb);
       if (slot->paused) continue;
       ++slot->readings;
-      if (!size_known_) slot->cpu_usec = std::max(SweepCgroup::cpu_usec(slot->cgroup_dir), 0LL);
+      if (!by_group) slot->cpu_usec = read->second.cpu_usec;
+      else if (!size_known_) slot->cpu_usec = std::max(SweepCgroup::cpu_usec(slot->cgroup_dir), 0LL);
       if (before >= 0 && now > before_s) {
         slot->rate_kb_s = static_cast<double>(std::max(kb - before, 0L)) / (now - before_s);
       }
-      if (slot->steady_from_kb < 0 || kb > slot->steady_from_kb + slot->steady_from_kb / 20 + 4096) {
+      if (slot->steady_from_kb < 0 || !shows_its_size(*slot, now) ||
+          kb > slot->steady_from_kb + slot->steady_from_kb / 20 + 4096) {
         slot->steady_from_kb = kb;
         slot->steady_since = now;
       } else if (now - slot->steady_since >= 0.2) {
@@ -304,9 +333,10 @@ WaveStats Executor::run_wave(ExecConfig cfg, std::span<const size_t> job_ids, st
     double may_reach_kb = 0;
     for (const auto& slot : slots) {
       if (!slot || slot->readings < 2) continue;
-      if (slot->cpu_usec < 50'000 && now - slot->child.start_s < 1.0) continue;
-      const double now_kb = static_cast<double>(slot->use_kb);
-      may_reach_kb = std::max({may_reach_kb, 1024.0, 2 * now_kb, now_kb + slot->rate_kb_s * 1.0});
+      if (!shows_its_size(*slot, now)) continue;
+      // (The most it has held, not what it holds: one that is just exiting gives it back.)
+      const double most_kb = static_cast<double>(slot->peak_kb);
+      may_reach_kb = std::max({may_reach_kb, 1024.0, 2 * most_kb, most_kb + slot->rate_kb_s * 1.0});
     }
     const bool room_for_all = may_reach_kb > 0 &&
                               static_cast<double>(running + 1) * may_reach_kb <= static_cast<double>(budget_kb);

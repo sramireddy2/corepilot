@@ -91,14 +91,14 @@ sweep options:
                           even jobs as fast as one running alone could not catch up
   --no-pressure           keep the number of jobs at once whatever memory they need; by
                           default no more are started than fit in the memory that was
-                          free, going by the largest job seen, and while the kernel
+                          free, going by the largest job seen (measured while it runs),
+                          the newest are paused if they outgrow that, and while the kernel
                           reports tasks stalled waiting for memory the number is
                           lowered and running jobs beyond it are paused
   --no-cgroup             do not give the jobs control groups of their own; by default,
                           where systemd lets a user have them, each job runs in one: it
                           is paused by freezing it, stopped together with everything it
-                          started, memory pressure is read for the jobs alone, and a
-                          job's memory is measured while it runs
+                          started, and memory pressure is read for the jobs alone
   --job-memory SIZE       no job may use more memory than SIZE (500M, 2G, ...): one that
                           needs more is stopped, alone, and counts as failed. Needs the
                           control groups above

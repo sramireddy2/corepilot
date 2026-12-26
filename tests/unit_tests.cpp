@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <numeric>
@@ -16,6 +17,7 @@
 #include "apps.hpp"
 #include "energy.hpp"
 #include "executor.hpp"
+#include "jobtree.hpp"
 #include "jobs.hpp"
 #include "load.hpp"
 #include "pressure.hpp"
@@ -1657,6 +1659,137 @@ TEST(cgroup_paths_and_sources) {
   CHECK(totals.cpu_us && *totals.cpu_us == 50 && totals.memory_us && *totals.memory_us == 700);
 }
 
+// Jobs that each hold some tens of megabytes in a shell variable for a little over half a
+// second.
+const std::string kBigJob = "x=$(head -c 40000000 /dev/zero | tr '\\0' a); sleep 0.6";
+
+// What a sweep does with the memory its running jobs hold, wherever that is read.
+void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& opts) {
+  {
+    // Jobs of unknown size and room for two at the most: one is started and measured
+    // before the others, so they are never all running together.
+    const JobSet jobs = sleep_jobs(4, kBigJob);
+    ExecOptions tight = opts;
+    tight.memory_free_kb = 140'000;
+    Executor exec(topo, jobs, tight);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 4 && s.failed == 0);
+    CHECK(exec.largest_job_kb() >= 30'000);
+    CHECK(s.max_rss_kb >= 30'000);
+    CHECK(s.memory_fit >= 1 && s.memory_fit <= 3);
+    CHECK(s.wall_s >= 1.1);  // all four at once would take about 0.8 s
+  }
+  {
+    // Jobs that do nothing for their first half second: holding next to nothing for that
+    // long is not taken for having stopped growing, so here too no more start than fit,
+    // and none has to be paused.
+    const JobSet jobs = sleep_jobs(4, "sleep 0.5; " + kBigJob);
+    ExecOptions tight = opts;
+    tight.memory_free_kb = 140'000;
+    Executor exec(topo, jobs, tight);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 4 && s.failed == 0);
+    CHECK(s.paused_for_use == 0);
+    CHECK(s.memory_fit >= 1 && s.memory_fit <= 3);
+  }
+  {
+    // A remembered size that is far too small lets all four start; when they grow past
+    // what fits, the newest are paused, and all of them finish.
+    const JobSet jobs = sleep_jobs(4, kBigJob);
+    ExecOptions wrong = opts;
+    wrong.memory_free_kb = 140'000;
+    wrong.expected_job_kb = 1'000;
+    Executor exec(topo, jobs, wrong);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 4 && s.failed == 0);
+    CHECK(s.paused_for_use >= 1);
+  }
+  {
+    // With the same room and plenty of it, nothing waits and nothing is paused.
+    const JobSet jobs = sleep_jobs(4, kBigJob);
+    ExecOptions roomy = opts;
+    roomy.memory_free_kb = 8'000'000;
+    Executor exec(topo, jobs, roomy);
+    const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
+    CHECK(s.succeeded == 4 && s.paused_for_use == 0 && s.memory_fit == 0);
+    CHECK(s.wall_s < 1.6);
+  }
+}
+
+TEST(job_use_from_proc) {
+  // A made-up /proc. Job 100 is a shell (its name chosen to confuse) with a child, a
+  // grandchild that left the process group, and one that lost its parent but not its
+  // group; job 200 is a single process; 300 is someone else's.
+  TempDir tmp;
+  const auto process = [&](int pid, const std::string& name, int parent, int group, int ticks, long anon_kb,
+                           long swap_kb, long share_kb) {
+    const std::string dir = std::to_string(pid) + "/";
+    tmp.write(dir + "stat", std::format("{} ({}) S {} {} {} 0 -1 4194304 1 2 3 4 {} 1 900 900 20 0 1 0 5", pid, name,
+                                        parent, group, group, ticks));
+    tmp.write(dir + "status", std::format("Name:\t{}\nVmRSS:\t  999999 kB\nRssAnon:\t  {} kB\nRssFile:\t  5000 kB\n"
+                                          "RssShmem:\t  10 kB\nVmSwap:\t  {} kB", name, anon_kb, swap_kb));
+    if (share_kb >= 0) {
+      tmp.write(dir + "smaps_rollup", std::format("5500-7fff ---p 0 00:00 0 [rollup]\nRss: 999999 kB\nPss: 999999 kB\n"
+                                                  "Pss_Anon: {} kB\nPss_Shmem: 0 kB\nSwapPss: 5 kB", share_kb));
+    }
+  };
+  process(1, "init", 0, 1, 7, 100, 0, -1);
+  process(100, "sh) S 1 (x", 1, 100, 9, 500, 0, -1);
+  process(101, "python3", 100, 100, 19, 100'000, 0, 40'000);
+  process(102, "worker", 101, 102, 29, 100'000, 20, 40'000);
+  process(103, "stray", 1, 100, 39, 200, 0, -1);
+  process(200, "solo", 1, 200, 49, 300'000, 1'000, 1);
+  process(300, "other", 1, 300, 59, 700'000, 0, -1);
+  const std::string proc = tmp.path.string();
+  const auto use = read_job_use({100, 200, 400}, proc);
+  CHECK(use.size() == 2 && use.contains(100) && use.contains(200));
+  if (use.size() == 2) {
+    // The two sizeable ones at their share, the small ones at their own figure.
+    CHECK(use.at(100).processes == 4);
+    CHECK(use.at(100).memory_kb == 510 + 40'005 + 40'005 + 210);
+    const long hz = sysconf(_SC_CLK_TCK);
+    CHECK(use.at(100).cpu_usec == 100LL * 1'000'000 / hz);
+    // One process shares with nobody: its own figure, swap included.
+    CHECK(use.at(200).processes == 1 && use.at(200).memory_kb == 301'010);
+  }
+  CHECK(read_job_use({100}, proc + "/absent").empty());
+  CHECK(read_job_use({}, proc).empty());
+
+  // For real: this process counts itself, and has used some CPU time or none.
+  const pid_t group = getpgrp();
+  const auto real = read_job_use({group});
+  CHECK(real.contains(group) && real.at(group).memory_kb > 0 && real.at(group).processes >= 1);
+}
+
+TEST(executor_measures_running_jobs_without_groups) {
+  const Topology topo = discover_topology();
+  ExecOptions opts;
+  opts.progress = false;
+  check_running_jobs_are_measured(topo, opts);
+  {
+    // One process holding 40 MB and three forked from it, which share it: 40 MB, not 160.
+    const JobSet jobs = sleep_jobs(1, "x=$(head -c 40000000 /dev/zero | tr '\\0' a); "
+                                      "(sleep 0.5; :) & (sleep 0.5; :) & (sleep 0.5; :) & wait");
+    ExecOptions roomy = opts;
+    roomy.memory_free_kb = 8'000'000;
+    Executor exec(topo, jobs, roomy);
+    CHECK(exec.run_wave({1, 1}, all_ids(jobs), "test").succeeded == 1);
+    CHECK(exec.largest_job_kb() >= 30'000 && exec.largest_job_kb() < 100'000);
+  }
+  {
+    // Two processes of 40 MB each that share nothing: a job of 80 MB, though no process
+    // of it was larger than 40.
+    const JobSet jobs = sleep_jobs(1, "sh -c \"$BIG_JOB\" & sh -c \"$BIG_JOB\" & wait");
+    ExecOptions roomy = opts;
+    roomy.memory_free_kb = 8'000'000;
+    setenv("BIG_JOB", kBigJob.c_str(), 1);
+    Executor exec(topo, jobs, roomy);
+    const WaveStats s = exec.run_wave({1, 1}, all_ids(jobs), "test");
+    unsetenv("BIG_JOB");
+    CHECK(s.succeeded == 1 && s.max_rss_kb >= 70'000);
+  }
+}
+
 // Needs a control group that is ours to divide: run inside
 // `systemd-run --user --scope -p Delegate=yes`, as scripts/e2e.sh does. Elsewhere it says
 // so and checks nothing.
@@ -1724,51 +1857,14 @@ TEST(cgroup_jobs_are_paused_and_stopped_whole) {
       CHECK(s.succeeded == 8 && s.failed == 0);
       CHECK(s.paused >= 1 && s.fewest_at_once >= 1 && s.fewest_at_once <= 3);
     }
-    // A job's memory, read from its group while it runs. Each of these jobs holds some
-    // tens of megabytes in a shell variable for a little over half a second.
+    // A job's memory, read from its group while it runs.
     CHECK(group->accounts_memory());
-    const std::string big = "x=$(head -c 40000000 /dev/zero | tr '\\0' a); sleep 0.6";
-    {
-      // Jobs of unknown size and room for two at the most: one is started and measured
-      // before the others, so they are never all running together.
-      const JobSet jobs = sleep_jobs(4, big);
-      ExecOptions tight = opts;
-      tight.memory_free_kb = 140'000;
-      Executor exec(topo, jobs, tight);
-      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
-      CHECK(s.succeeded == 4 && s.failed == 0);
-      CHECK(exec.largest_job_kb() >= 30'000);
-      CHECK(s.max_rss_kb >= 30'000);
-      CHECK(s.memory_fit >= 1 && s.memory_fit <= 3);
-      CHECK(s.wall_s >= 1.1);  // all four at once would take about 0.8 s
-    }
-    {
-      // A remembered size that is far too small lets all four start; when they grow past
-      // what fits, the newest are paused, and all of them finish.
-      const JobSet jobs = sleep_jobs(4, big);
-      ExecOptions wrong = opts;
-      wrong.memory_free_kb = 140'000;
-      wrong.expected_job_kb = 1'000;
-      Executor exec(topo, jobs, wrong);
-      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
-      CHECK(s.succeeded == 4 && s.failed == 0);
-      CHECK(s.paused_for_use >= 1);
-    }
-    {
-      // With the same room and plenty of it, nothing waits and nothing is paused.
-      const JobSet jobs = sleep_jobs(4, big);
-      ExecOptions roomy = opts;
-      roomy.memory_free_kb = 8'000'000;
-      Executor exec(topo, jobs, roomy);
-      const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
-      CHECK(s.succeeded == 4 && s.paused_for_use == 0 && s.memory_fit == 0);
-      CHECK(s.wall_s < 1.6);
-    }
+    check_running_jobs_are_measured(topo, opts);
     {
       // A hard limit on each job: the two that need more are killed, alone.
       JobSet jobs;
       jobs.name = "test";
-      for (const std::string& command : {big, std::string("true"), big, std::string("sleep 0.1")}) {
+      for (const std::string& command : {kBigJob, std::string("true"), kBigJob, std::string("sleep 0.1")}) {
         jobs.jobs.push_back(Job{{"/bin/sh", "-c", command}, command});
       }
       ExecOptions limited = opts;
@@ -1815,8 +1911,8 @@ TEST(executor_starts_no_more_jobs_than_fit) {
   opts.heed_memory_pressure = false;
   opts.memory_free_kb = 1;  // room for one job, whatever its size
   {
-    // Three start together, nothing being known. Once one has finished its size is, and
-    // the other three run one at a time: 0.2 s and then three times 0.2 s.
+    // One starts, nothing being known, and there is no room for a second beside it: all
+    // six run one at a time.
     Executor exec(topo, jobs, opts);
     CHECK(exec.memory_fit() == 0);
     const WaveStats s = exec.run_wave({3, 1}, ids, "test");

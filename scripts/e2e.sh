@@ -444,7 +444,7 @@ if [ "$ncpu" -ge 4 ]; then
   # The jobs stay a moment, so that both run at the same time and each has a place of its
   # own: where a job's memory is measured, the second starts once the first has shown its
   # size, and a job that was over at once would be gone by then.
-  job_file where 'grep Cpus_allowed_list /proc/self/status | cut -f2; sleep 0.5'
+  job_file where 'grep Cpus_allowed_list /proc/self/status | cut -f2; sleep 1.5'
   where() {  # where LOAD [OPTIONS]: a 2-job sweep told that LOAD CPUs are in use by others
     rm -rf "$W/logs"
     COREPILOT_OTHER_LOAD=$1 $B sweep --jobs "$W/where.json" --mode fixed --workers 2 --threads 1 --no-learn \
@@ -571,6 +571,13 @@ assert all(jobs[i]['ok'] and 'over_memory' not in jobs[i] for i in (1, 2, 3)), j
   has "one job is measured before the rest, and no more run at once than fit" "$out" '^memory: the largest job so far used [0-9.]+ MiB and [0-9.]+ MiB was free when the sweep started: at most 2 jobs at once'
   hasnt "so the kernel never reports them short of memory" "$out" '^memory pressure:'
   has "and every job runs" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
+  # The same where the jobs have no groups: their memory is read from /proc.
+  out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/blind.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1); code=$?
+  is "without control groups it exits 0 too" $code 0
+  hasnt "really without them" "$out" '^control groups:'
+  has "there too one job is measured before the rest" "$out" '^memory: the largest job so far used [0-9.]+ MiB and [0-9.]+ MiB was free when the sweep started: at most 2 jobs at once'
+  hasnt "and the kernel never reports them short of memory" "$out" '^memory pressure:'
+  has "and there too every job runs" "$out" 'finished 16 of 16 jobs .*16 ok, 0 failed'
 
   out=$(systemd-run --user --scope -q -p Delegate=yes "$PWD/${BUILD:-build}/unit_tests" cgroup 2>&1)
   has "the unit tests of this pass inside a delegated group" "$out" '[0-9]+ tests, [0-9]+ checks, 0 failed'
