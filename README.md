@@ -795,6 +795,24 @@ on memory for a moment, which the old rule avoided by running everything one at 
 first version took the usual size from the last 32 jobs and started them all together; it
 needed 9.8 s for the jobs of growing size, because the estimate lagged behind them.
 
+**Jobs that grow slowly.** Python jobs that take four seconds to come to 320 MB, eight of
+them, 800 MB limit. Some load their data steadily; others work for a second and a half on
+30 MB first:
+
+| | Steadily | After a quiet start |
+|---|---|---|
+| Told to run 2 at once, which is what fits | 18.0 s | 18.0 s |
+| First time, told to run 8 at once | 19.6 s, 22.8 s, 24.5 s | 21.0 s, 20.2 s, 27.2 s |
+| Again, when the usual size is known | 18.1 s | 20.1 s, 21.5 s, 11.7 s, 16.4 s |
+
+The first job's size says little here: while Python loads its libraries it holds next to
+nothing and hardly grows. The others are let go, outgrow the memory, stall, and are paused;
+every job finishes, in up to half as much time again. Two remedies were tried and left out.
+Looking ten seconds ahead of a growing job instead of one made no difference (21.4 to
+27.9 s). Setting aside the usual size for a job that has stopped growing early ended the
+stalls of a sweep that comes back, but not its cost: 17.4 s on average for eight jobs either
+way, and 8.6 s against 7.5 s for four, because quiet starts can well overlap with other jobs.
+
 What it costs where memory is plentiful: nothing that could be measured for jobs that
 start working at once (400 jobs that do nothing: 0.25 to 1.07 s with groups, 0.29 to
 0.90 s without, run in turns). A sweep whose first job does nothing at first waits for it,
@@ -903,7 +921,7 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Adaptive sweep, grid, fixed | Works |
 | Skipping shapes that cannot catch up | Works, and saves little here: see [Measured on this machine](#measured-on-this-machine) |
 | No more jobs at once than fit in free memory | Works from the first finished job on, and from the start for a sweep that has run before or that explores; tested with real jobs inside a memory-limited systemd scope. A first-time sweep at a fixed shape measures its first job before starting the rest |
-| Measuring a job's memory while it runs | Works, from the job's control group or from `/proc`; tested both ways with real jobs and in the suites. The first job is measured before the rest start; a job that takes more than a second or so to show its size is not caught that way, only by the pausing that follows. **Not tested:** jobs that grow slowly over many seconds, and the whole machine short of memory |
+| Measuring a job's memory while it runs | Works, from the job's control group or from `/proc`; tested both ways with real jobs and in the suites. The first job is measured before the rest start; a job that takes more than a second or so to show its size is not caught that way, only by the pausing that follows. Jobs that take seconds to load their data cost a first-time sweep up to half as much time again (measured). **Not tested:** the whole machine short of memory |
 | `--job-memory` | Works where each job has a control group and the user's groups may account for memory; refused elsewhere |
 | Fewer jobs at once under memory pressure | Works on a kernel with pressure stall information; tested with real jobs made to swap inside a memory-limited systemd scope (see [Measured on this machine](#measured-on-this-machine)), and in the suites against stand-in pressure files. **Not tested** with the whole machine short of memory, nor with jobs that react badly to being paused |
 | Per-command thread learning (`run`) | Works |
