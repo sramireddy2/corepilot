@@ -1659,11 +1659,18 @@ TEST(cgroup_paths_and_sources) {
   CHECK(totals.cpu_us && *totals.cpu_us == 50 && totals.memory_us && *totals.memory_us == 700);
 }
 
-// Jobs that each hold 40 MB in shell variables for a little over half a second. In ten
-// pieces, because a shell needs twice the size of a variable while it is set: with one of
-// 40 MB the job held 80 for a moment, which was seen in some runs and not in others.
-const std::string kBigJob =
-    "for i in 0 1 2 3 4 5 6 7 8 9; do eval \"x$i=\\$(head -c 4000000 /dev/zero | tr '\\\\0' a)\"; done; sleep 0.6";
+// Jobs that each hold 40 MB for a little over half a second: tail keeps what it has read
+// until its input ends. The memory is there before the job has done any work to speak of,
+// and does not change after. A job that grew bit by bit, with lulls, was sometimes taken for
+// a smaller one on a slow or busy machine, and more were started than these tests allow.
+std::string big_job(const std::string& hold_s) {
+  return "{ head -c 40000000 /dev/zero; i=0; while [ $i -lt 60000 ]; do i=$((i+1)); done; sleep " + hold_s +
+         "; } | tail -c 40000000 > /dev/null";
+}
+const std::string kBigJob = big_job("0.6");
+// The same for longer, for tests in which it must be seen while it runs: where a reading of
+// /proc takes long, the next one waits, for a second or more on a slow machine.
+const std::string kLongBigJob = big_job("2");
 
 // What a sweep does with the memory its running jobs hold, wherever that is read.
 void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& opts) {
@@ -1683,9 +1690,9 @@ void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& op
   }
   {
     // Jobs that do nothing for their first half second: holding next to nothing for that
-    // long is not taken for having stopped growing, so they are not all let go. (Now and
-    // then one too many is, when the first pauses for breath as it grows; that one is
-    // paused. With all four running, two at least would have to be.)
+    // long is not taken for having stopped growing, so they are not all let go. (On a very
+    // busy machine one too many may be, and is paused. With all four running, two at least
+    // would have to be.)
     const JobSet jobs = sleep_jobs(4, "sleep 0.5; " + kBigJob);
     ExecOptions tight = opts;
     tight.memory_free_kb = 140'000;
@@ -1698,7 +1705,7 @@ void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& op
   {
     // A remembered size that is far too small lets all four start; when they grow past
     // what fits, the newest are paused, and all of them finish.
-    const JobSet jobs = sleep_jobs(4, kBigJob);
+    const JobSet jobs = sleep_jobs(4, kLongBigJob);
     ExecOptions wrong = opts;
     wrong.memory_free_kb = 140'000;
     wrong.expected_job_kb = 1'000;
@@ -1731,7 +1738,7 @@ void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& op
     JobSet jobs;
     jobs.name = "test";
     for (int i = 0; i < 11; ++i) {
-      const std::string command = i >= 5 && i < 8 ? kBigJob : std::string("sleep 0.1");
+      const std::string command = i >= 5 && i < 8 ? kLongBigJob : std::string("sleep 0.1");
       jobs.jobs.push_back(Job{{"/bin/sh", "-c", command}, command});
     }
     ExecOptions tight = opts;
@@ -1743,13 +1750,13 @@ void check_running_jobs_are_measured(const Topology& topo, const ExecOptions& op
   }
   {
     // With the same room and plenty of it, nothing waits and nothing is paused.
-    const JobSet jobs = sleep_jobs(4, kBigJob);
+    const JobSet jobs = sleep_jobs(4, kLongBigJob);
     ExecOptions roomy = opts;
     roomy.memory_free_kb = 8'000'000;
     Executor exec(topo, jobs, roomy);
     const WaveStats s = exec.run_wave({4, 1}, all_ids(jobs), "test");
     CHECK(s.succeeded == 4 && s.paused_for_use == 0 && s.memory_fit == 0);
-    CHECK(s.wall_s < 2.2);  // one at a time they would take about 3.4 s
+    CHECK(s.wall_s < 6.0);  // one at a time they would take more than 8 s
   }
 }
 

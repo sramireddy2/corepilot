@@ -1,0 +1,54 @@
+# Builds CorePilot and runs its tests on GitHub's Linux machines.
+#
+# Those are virtual machines with few CPUs: the checks that need more CPUs, hardware
+# counters, an energy source or libraries that are not installed there report themselves
+# as skipped. The emulated machines (scripts/vm_test.sh) are not run here; they are slow.
+name: tests
+
+on:
+  push:
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build (warnings are errors)
+        run: make -j"$(nproc)" CXXFLAGS="-O2 -g -Werror"
+
+      - name: Start a systemd user session
+        # The tests of control groups and memory limits start scopes in it.
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+
+      - name: What this machine is
+        run: |
+          uname -r; free -m; systemctl --user is-system-running --wait || true
+          systemd-run --user --scope -q -p Delegate=yes true && echo "user scopes work"
+          build/corepilot info
+
+      - name: Unit tests
+        run: make check
+
+      - name: Unit tests of control groups
+        run: systemd-run --user --scope -q -p Delegate=yes build/unit_tests cgroup
+
+      - name: Hardware discovery on hwloc's saved machines
+        run: scripts/check_machines.py "$(scripts/fetch_hwloc_machines.sh)"
+
+      - name: End-to-end tests
+        run: make e2e
