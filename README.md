@@ -813,6 +813,25 @@ Looking ten seconds ahead of a growing job instead of one made no difference (21
 stalls of a sweep that comes back, but not its cost: 17.4 s on average for eight jobs either
 way, and 8.6 s against 7.5 s for four, because quiet starts can well overlap with other jobs.
 
+**One job too many.** A first-time sweep sometimes starts one to three jobs more than fit and
+pauses them a moment later. Traced, this has two causes: the growth of the first job is taken
+from its last two readings, a fiftieth of a second apart, in which a job that grows in steps
+often does not grow at all; and a job counts as grown up when it gains less than 5% and 4 MB
+in a fifth of a second, which for a small one is still nearly 20 MB a second. Measuring growth
+over a fifth of a second and allowing 1% and 1 MB cut the short sweeps with a pause, on a busy
+machine, from 29 to 7 of 32. It was left out all the same, because it holds jobs back longer.
+First-time sweeps told to run 8 at once, 800 MB limit, mean and worst:
+
+| | As it is | With both changed |
+|---|---|---|
+| Python jobs that come to 300 MB in steps, two fit, 23 runs each | 7.6 s, 14.3 s | 7.4 s, 8.1 s |
+| The same with 100 MB, six fit, 10 runs each | 6.2 s, 6.6 s | 6.7 s, 6.9 s |
+| The same with 500 MB, one fits, 6 runs each | 9.9 s, 10.6 s | 10.1 s, 11.0 s |
+
+So the rare slow run (4 of the 23 took over 10 s) goes away, and most others take half a
+second to a second longer. Changing only the first of the two did no better, and letting one
+second job start early made jobs that fill their memory at once slower (6.2 s against 3.5 s).
+
 What it costs where memory is plentiful: nothing that could be measured for jobs that
 start working at once (400 jobs that do nothing: 0.25 to 1.07 s with groups, 0.29 to
 0.90 s without, run in turns). A sweep whose first job does nothing at first waits for it,
