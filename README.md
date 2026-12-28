@@ -886,7 +886,8 @@ found and planned on nine of them.
 
 `.github/workflows/tests.yml` runs all of the above on GitHub's Linux machines at every
 push that changes more than documentation. Those are small virtual machines: checks that
-need more CPUs, Python libraries, hardware counters or an energy source are skipped there.
+need more CPUs, hardware counters or an energy source are skipped there. Of the Python
+libraries, NumPy, scikit-learn and XGBoost are installed for them.
 
 To run the real binary on kinds of machine this one is not, `scripts/vm_test.sh` boots
 three emulated ones in QEMU: two sockets of four cores with two threads a core and a NUMA
