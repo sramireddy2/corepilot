@@ -365,11 +365,12 @@ fi
 
 echo "== shapes that cannot catch up"
 if [ "$ncpu" -ge 4 ]; then
-  # Half of each job stays on one thread, so one job alone on every thread is far from
-  # fast enough for one job at a time to match many at once.
-  printf '{"jobs": [{"cmd": "%s --mode omp --work 15 --serial 0.5", "repeat": 48}]}\n' "$BURN" > "$W/serial.json"
+  # Nine tenths of each job stay on one thread, so one job alone on every thread is far
+  # from fast enough for one job at a time to match many at once. (With half, it was close
+  # enough to be measured on two cores with two threads each.)
+  printf '{"jobs": [{"cmd": "%s --mode omp --work 15 --serial 0.9", "repeat": 48}]}\n' "$BURN" > "$W/serial.json"
   out=$($B sweep --jobs "$W/serial.json" --no-learn --log-dir none 2>&1); code=$?
-  is "a sweep of half-serial jobs exits 0" $code 0
+  is "a sweep of mostly serial jobs exits 0" $code 0
   has "a shape that could not catch up is skipped without being measured" "$out" ' 0 jobs .* skipped: at most [0-9.]+ jobs/min'
   has "and the sweep says so" "$out" '^skipped shapes were not measured'
   has "every job still runs" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
@@ -514,10 +515,19 @@ out=$($B run --threads 1 --no-learn --no-perf -- sh -c 'exit 5' 2>&1); is "run p
 echo "== control groups of the sweep's own"
 if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
   printf '{"jobs": [{"cmd": "true", "repeat": 4}]}\n' > "$W/quick.json"
+  # A sweep moves itself into a scope only from a login session. Started from anything else,
+  # such as a service, it stays where it was put; the checks below then start it in one.
+  own=
   out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --no-learn --log-dir none 2>&1); code=$?
-  is "a sweep that moves itself into a scope still exits 0" $code 0
-  has "and gives its jobs control groups of their own" "$out" '^control groups: each job runs in a group of its own'
-  has "info says what a sweep would do" "$($B info 2>&1)" '^Cgroups +a sweep (starts itself inside a systemd scope and )?gives each job a control group of its own'
+  if $B info 2>&1 | grep -q '^Cgroups *not used by sweeps here'; then
+    hasnt "a sweep that is not in a login session stays where it is" "$out" '^control groups:'
+    skipped "a sweep that moves itself into a scope" "these tests were not started from a login session of a user who lingers"
+    own="systemd-run --user --scope -q -p Delegate=yes"
+  else
+    is "a sweep that moves itself into a scope still exits 0" $code 0
+    has "and gives its jobs control groups of their own" "$out" '^control groups: each job runs in a group of its own'
+    has "info says what a sweep would do" "$($B info 2>&1)" '^Cgroups +a sweep (starts itself inside a systemd scope and )?gives each job a control group of its own'
+  fi
   out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --no-learn --log-dir none --no-cgroup 2>&1)
   hasnt "--no-cgroup keeps things as they were" "$out" '^control groups:'
   out=$($B sweep --jobs "$W/quick.json" --mode fixed --workers 2 --dry-run 2>&1)
@@ -533,7 +543,7 @@ if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
 
   # A job that starts a process outside its process group, then outstays its timeout.
   printf '{"jobs": ["setsid sleep 31415 & sleep 31415"]}\n' > "$W/escape.json"
-  $B sweep --jobs "$W/escape.json" --mode fixed --workers 1 --timeout 1 --no-learn --log-dir none >/dev/null 2>&1
+  $own $B sweep --jobs "$W/escape.json" --mode fixed --workers 1 --timeout 1 --no-learn --log-dir none >/dev/null 2>&1
   sleep 0.5
   is "a timed-out job takes along what had left its process group" "$(pgrep -fc 'sleep 31415')" 0
   $B sweep --jobs "$W/escape.json" --mode fixed --workers 1 --timeout 1 --no-learn --log-dir none --no-cgroup >/dev/null 2>&1
@@ -544,7 +554,7 @@ if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
 
   # corepilot itself killed outright, with no chance to clean up.
   printf '{"jobs": [{"cmd": "setsid sleep 27182 & sleep 27182", "repeat": 2}]}\n' > "$W/orphan.json"
-  $B sweep --jobs "$W/orphan.json" --mode fixed --workers 2 --no-learn --log-dir none >/dev/null 2>&1 &
+  $own $B sweep --jobs "$W/orphan.json" --mode fixed --workers 2 --no-learn --log-dir none >/dev/null 2>&1 &
   pid=$!; sleep 2; kill -KILL $pid; wait $pid 2>/dev/null
   sleep 1
   is "if corepilot is killed outright, nothing its jobs started survives" "$(pgrep -fc 'sleep 27182')" 0
@@ -552,7 +562,7 @@ if systemd-run --user --scope -q -p Delegate=yes true 2>/dev/null; then
 
   # A limit on each job's memory: the job that needs more is stopped, the others run.
   printf '{"jobs": ["%s --mode mem --work 2 --mem-mb 200", "true", "true", "true"]}\n' "$BURN" > "$W/greedy.json"
-  out=$($B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 64M --no-learn --log-dir none --report "$W/greedy-report.json" 2>&1); code=$?
+  out=$($own $B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 64M --no-learn --log-dir none --report "$W/greedy-report.json" 2>&1); code=$?
   is "a job that needs more than --job-memory fails the sweep" $code 1
   has "the limit is announced" "$out" '^memory limit: a job that needs more than 64(\.0)? MiB is stopped'
   has "the job is named, with the reason" "$out" '1 of them needed more than the 64(\.0)? MiB a job may use \(--job-memory\) and was stopped: 0$'
@@ -563,7 +573,7 @@ jobs = {j['index']: j for j in json.load(open('$W/greedy-report.json'))['jobs']}
 assert jobs[0].get('over_memory') is True and not jobs[0]['ok'], jobs[0]
 assert all(jobs[i]['ok'] and 'over_memory' not in jobs[i] for i in (1, 2, 3)), jobs
 " 2>"$W/err"; then ok "the JSON report marks it"; else bad "the JSON report marks it" "$(cat "$W/err")"; fi
-  out=$($B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 1G --no-learn --log-dir none 2>&1); code=$?
+  out=$($own $B sweep --jobs "$W/greedy.json" --mode fixed --workers 2 --job-memory 1G --no-learn --log-dir none 2>&1); code=$?
   is "under a limit that is high enough every job runs" $code 0
   out=$($B sweep --jobs "$W/greedy.json" --job-memory 64M --no-cgroup --no-learn --log-dir none 2>&1); code=$?
   is "--job-memory with --no-cgroup is a usage error" $code 2

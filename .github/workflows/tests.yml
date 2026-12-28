@@ -50,5 +50,10 @@ jobs:
       - name: Hardware discovery on hwloc's saved machines
         run: scripts/check_machines.py "$(scripts/fetch_hwloc_machines.sh)"
 
-      - name: End-to-end tests
-        run: make e2e
+      - name: End-to-end tests, from a login session
+        # This step runs in a system service, out of which a sweep does not move itself. A
+        # login session is what users have, so one is opened for the tests.
+        run: |
+          sudo systemd-run --quiet --pipe --wait --collect -p PAMName=login -p User="$USER" \
+            -p WorkingDirectory="$PWD" --setenv=PATH="$PATH" --setenv=HOME="$HOME" \
+            bash -c 'echo "in $(cat /proc/self/cgroup)"; build/corepilot info | grep Cgroups; exec make e2e'
