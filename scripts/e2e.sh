@@ -45,12 +45,20 @@ $PY -c 'import numpy, sklearn, xgboost' 2>/dev/null && have_libs=1
 can_import() { "$1" -c "import $2" 2>/dev/null; }
 # job_file NAME COMMAND: a two-job file running COMMAND, at $W/NAME.json.
 job_file() { printf '{"jobs": [{"cmd": "%s", "repeat": 2}]}\n' "$2" > "$W/$1.json"; }
-# reported NAME PIN: what the two jobs of $W/NAME.json print at 2 jobs x 3 threads.
+# How many threads the jobs of these checks get: not as many as there are CPUs, which is
+# what a runtime that heeds nothing would use.
+T=3; [ "$ncpu" -lt 6 ] && T=2
+# reported NAME PIN: what the two jobs of $W/NAME.json print at 2 jobs x $T threads.
 reported() {
   rm -rf "$W/logs"
-  $B sweep --jobs "$W/$1.json" --mode fixed --workers 2 --threads 3 --pin "$2" --no-learn --log-dir "$W/logs" >/dev/null 2>&1
+  $B sweep --jobs "$W/$1.json" --mode fixed --workers 2 --threads "$T" --pin "$2" --no-learn --log-dir "$W/logs" >/dev/null 2>&1
   cat "$W"/logs/job-*.log 2>/dev/null
 }
+
+# both NAME TEXT WORDS: TEXT must hold a report ("seed=...") of each of two jobs, with WORDS in it.
+both() { if [ "$(printf '%s\n' "$2" | grep -c 'seed=')" = 2 ] && [ "$(printf '%s\n' "$2" | grep 'seed=' | grep -cF -- "$3")" = 2 ]
+         then ok "$1"; else bad "$1" "wanted two reports with '$3' in:
+$2"; fi; }
 
 echo "== machine"
 out=$($B info 2>&1); is "info exits 0" $? 0
@@ -190,13 +198,13 @@ fi
 echo "== more runtimes, each on the real thing"
 # Every check runs with --pin off where it can, so the thread count the job reports comes
 # from the variable CorePilot set and not from the CPUs it was confined to.
-if [ "$ncpu" -lt 6 ]; then
-  skipped "more runtimes" "fewer than 6 CPUs"
+if [ "$ncpu" -lt 4 ]; then
+  skipped "more runtimes" "fewer than 4 CPUs"
 else
   if can_import "$PY" polars; then
     job_file polars "$PY examples/python/polars_agg.py --rows 200000"
     has "Polars is recognised" "$($B detect --jobs "$W/polars.json" 2>&1)" 'imports polars'
-    hasnt "Polars sizes its pool from POLARS_MAX_THREADS" "$(reported polars off | grep -v 'threads=3 ')" 'seed='
+    both "Polars sizes its pool from POLARS_MAX_THREADS" "$(reported polars off)" "threads=$T "
   else skipped "Polars" "not importable by $PY"; fi
   # busy_at_most N: both jobs on stdin must report busy= (cores kept busy), neither above N.
   busy_at_most() { awk -v max="$1" -F'busy=' '/busy=/{n++; split($2, a, " "); if (a[1] > max) bad=1} END{exit !(n == 2 && !bad)}'; }
@@ -204,50 +212,50 @@ else
     job_file lgbm "$PY examples/python/lgbm_fit.py --rows 60000 --rounds 40"
     has "LightGBM is recognised" "$($B detect --jobs "$W/lgbm.json" 2>&1)" 'imports lightgbm'
     out=$(reported lgbm off)
-    if printf '%s\n' "$out" | busy_at_most 3.4; then ok "LightGBM keeps to OMP_NUM_THREADS"
+    if printf '%s\n' "$out" | busy_at_most "$T.4"; then ok "LightGBM keeps to OMP_NUM_THREADS"
     else bad "LightGBM keeps to OMP_NUM_THREADS" "$out"; fi
   else skipped "LightGBM" "not importable by $PY"; fi
   if can_import "$PY" numba; then
     job_file numba "$PY examples/python/numba_prange.py --paths 20000"
     has "Numba is recognised" "$($B detect --jobs "$W/numba.json" 2>&1)" 'imports numba'
-    hasnt "Numba sizes its pool from NUMBA_NUM_THREADS" "$(reported numba off | grep -v 'threads=3 ')" 'seed='
+    both "Numba sizes its pool from NUMBA_NUM_THREADS" "$(reported numba off)" "threads=$T "
   else skipped "Numba" "not importable by $PY"; fi
   if can_import "$PY" duckdb; then
     job_file duckdb "$PY examples/python/duckdb_agg.py --rows 500000"
     has "DuckDB is recognised, with a warning that it reads no variable" "$($B detect --jobs "$W/duckdb.json" 2>&1)" 'DuckDB has no thread variable'
     out=$(reported duckdb off)
-    hasnt "a DuckDB script that reads COREPILOT_THREADS gets its thread count" "$(printf '%s\n' "$out" | grep -v 'threads=3 ')" 'seed='
-    if printf '%s\n' "$out" | busy_at_most 3.4; then ok "and DuckDB keeps to it"
+    both "a DuckDB script that reads COREPILOT_THREADS gets its thread count" "$out" "threads=$T "
+    if printf '%s\n' "$out" | busy_at_most "$T.4"; then ok "and DuckDB keeps to it"
     else bad "and DuckDB keeps to it" "$out"; fi
   else skipped "DuckDB" "not importable by $PY"; fi
   if can_import "$PY" catboost; then
     job_file catboost "$PY examples/python/catboost_fit.py --rows 20000 --rounds 60"
     has "CatBoost is recognised, with a warning that it reads no variable" "$($B detect --jobs "$W/catboost.json" 2>&1)" 'CatBoost sizes its thread pool'
     out=$(reported catboost off)
-    hasnt "a CatBoost script that reads COREPILOT_THREADS gets its thread count" "$(printf '%s\n' "$out" | grep -v 'threads=3 ')" 'seed='
-    if printf '%s\n' "$out" | busy_at_most 3.4; then ok "and CatBoost keeps to it"
+    both "a CatBoost script that reads COREPILOT_THREADS gets its thread count" "$out" "threads=$T "
+    if printf '%s\n' "$out" | busy_at_most "$T.4"; then ok "and CatBoost keeps to it"
     else bad "and CatBoost keeps to it" "$out"; fi
   else skipped "CatBoost" "not importable by $PY"; fi
   if can_import "$PY" torch; then
     job_file torch "$PY examples/python/torch_train.py --steps 2"
     has "PyTorch is recognised" "$($B detect --jobs "$W/torch.json" 2>&1)" 'imports torch'
-    hasnt "PyTorch sizes its intra-op pool from OMP_NUM_THREADS" "$(reported torch off | grep -v 'threads=3 ')" 'seed='
-    hasnt "a confined PyTorch job also sizes its inter-op pool to its CPUs" "$(reported torch auto | grep -v 'interop=3 ')" 'seed='
+    both "PyTorch sizes its intra-op pool from OMP_NUM_THREADS" "$(reported torch off)" "threads=$T "
+    both "a confined PyTorch job also sizes its inter-op pool to its CPUs" "$(reported torch auto)" "interop=$T "
   else skipped "PyTorch" "not importable by $PY"; fi
   PYTF=${PYTHON_TF:-$PY}
   if can_import "$PYTF" tensorflow; then
     job_file tf "$PYTF examples/python/tf_matmul.py --steps 40"
     has "TensorFlow is recognised" "$($B detect --jobs "$W/tf.json" 2>&1)" 'imports tensorflow'
     out=$(reported tf off)
-    # The script prints how many cores it kept busy; with 3 threads that cannot pass 3.
-    if printf '%s\n' "$out" | awk -F'busy=' '/busy=/{n++; split($2, a, " "); if (a[1] > 3.4) bad=1} END{exit !(n == 2 && !bad)}'; then
+    # The script prints how many cores it kept busy; that cannot pass the threads it was given.
+    if printf '%s\n' "$out" | awk -v max="$T.4" -F'busy=' '/busy=/{n++; split($2, a, " "); if (a[1] > max) bad=1} END{exit !(n == 2 && !bad)}'; then
       ok "TensorFlow keeps to TF_NUM_INTRAOP_THREADS"
     else bad "TensorFlow keeps to TF_NUM_INTRAOP_THREADS" "$out"; fi
   else skipped "TensorFlow" "not importable by $PYTF (set PYTHON_TF)"; fi
   if command -v go >/dev/null && go build -o "$W/goprimes" examples/go/primes.go 2>/dev/null; then
     job_file go "$W/goprimes --limit 200000"
     has "a Go binary is recognised" "$($B detect --jobs "$W/go.json" 2>&1)" 'is a Go binary'
-    hasnt "Go takes GOMAXPROCS from the variable" "$(reported go off | grep -v 'gomaxprocs=3 numcpu='"$ncpu")" 'seed='
+    both "Go takes GOMAXPROCS from the variable" "$(reported go off)" "gomaxprocs=$T numcpu=$ncpu"
   else skipped "Go" "no Go toolchain"; fi
   if command -v cmake >/dev/null && cmake -S examples/cmake -B "$W/cb" >/dev/null 2>&1; then
     out=$($B run --threads 4 --no-learn --no-perf -- cmake --build "$W/cb" 2>&1)
@@ -262,8 +270,8 @@ else
     job_file r "$RS examples/r/dt_agg.R {index} 100000"
     has "R is recognised" "$($B detect --jobs "$W/r.json" 2>&1)" 'Rscript runs R'
     out=$(reported r off)
-    hasnt "data.table and the parallel package take the thread count" "$(printf '%s\n' "$out" | grep -v 'dt_threads=3 mc_cores=3 ')" 'seed='
-    if printf '%s\n' "$out" | awk -F'blas_busy=' '/blas_busy=/{n++; split($2, a, " "); if (a[1] > 3.4) bad=1} END{exit !(n == 2 && !bad)}'; then
+    both "data.table and the parallel package take the thread count" "$out" "dt_threads=$T mc_cores=$T "
+    if printf '%s\n' "$out" | awk -v max="$T.4" -F'blas_busy=' '/blas_busy=/{n++; split($2, a, " "); if (a[1] > max) bad=1} END{exit !(n == 2 && !bad)}'; then
       ok "R's BLAS keeps to the thread count"
     else bad "R's BLAS keeps to the thread count" "$out"; fi
   else skipped "R" "no Rscript with data.table (set RSCRIPT)"; fi
@@ -271,21 +279,21 @@ else
   if "$JL" --version >/dev/null 2>&1; then
     job_file julia "$JL examples/julia/threads.jl {index} 100000"
     has "Julia is recognised" "$($B detect --jobs "$W/julia.json" 2>&1)" 'runs julia'
-    hasnt "Julia takes its threads and its BLAS threads from the variables" "$(reported julia off | grep -v 'threads=3 blas=3 ')" 'seed='
+    both "Julia takes its threads and its BLAS threads from the variables" "$(reported julia off)" "threads=$T blas=$T "
   else skipped "Julia" "no julia (set JULIA)"; fi
   JV=${JAVA:-java}
   if "$JV" -version >/dev/null 2>&1; then
     job_file java "$JV examples/java/Primes.java {index} 100000"
     has "a JVM command is recognised" "$($B detect --jobs "$W/java.json" 2>&1)" 'runs on the JVM'
     # The common pool keeps one processor for the thread that submits work.
-    hasnt "the JVM sees as many processors as it has threads" "$(reported java off | grep seed= | grep -v 'processors=3 pool=2 ')" 'seed='
+    both "the JVM sees as many processors as it has threads" "$(reported java off)" "processors=$T pool=$((T - 1)) "
   else skipped "JVM" "no java (set JAVA)"; fi
   CG=${CARGO:-cargo}
   if "$CG" --version >/dev/null 2>&1 &&
      PATH="$(dirname "$(command -v "$CG")"):$PATH" "$CG" build --release --quiet --manifest-path examples/rust/Cargo.toml --target-dir "$W/rust" 2>/dev/null; then
     job_file rust "$W/rust/release/rayon_demo {index} 100000"
-    hasnt "Rayon takes its pool size from RAYON_NUM_THREADS" "$(reported rust off | grep -v 'rayon=3 cpus='"$ncpu")" 'seed='
-    has "a cargo build is recognised and given its job count" "$($B detect --shape 2x3 -- "$CG" build 2>&1)" 'CARGO_BUILD_JOBS=3'
+    both "Rayon takes its pool size from RAYON_NUM_THREADS" "$(reported rust off)" "rayon=$T cpus=$ncpu"
+    has "a cargo build is recognised and given its job count" "$($B detect --shape "2x$T" -- "$CG" build 2>&1)" "CARGO_BUILD_JOBS=$T"
   else skipped "Rust" "no cargo, or the Rayon example did not build (set CARGO)"; fi
 fi
 
