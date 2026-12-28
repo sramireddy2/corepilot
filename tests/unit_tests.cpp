@@ -1243,6 +1243,51 @@ TEST(memory_pruning) {
   CHECK(alive >= 1);
 }
 
+TEST(shapes_set_aside_for_memory_come_back) {
+  SuccessiveHalving::Params p;
+  p.total_jobs = 500;
+  p.predict = false;
+  const auto seconds = [](ExecConfig) { return 1.0; };  // a job takes as long in any shape: more at once is faster
+  {
+    // The first jobs look too big for more than one at a time, and the search ends with
+    // that; then they turn out to be small.
+    SuccessiveHalving search(candidate_configs(8, 8, 500), p);
+    CHECK(search.fewest_set_aside() == 0);
+    search.set_aside_above(1, "too big");
+    CHECK(search.fewest_set_aside() == 2);
+    CHECK(simulate(search, seconds).workers == 1);
+    CHECK(!search.exploring());
+    CHECK(search.bring_back(1) == 0 && !search.exploring());
+    CHECK(search.bring_back(4) == 4);  // 2x2, 2x4, 4x1 and 4x2
+    CHECK(search.exploring() && search.fewest_set_aside() == 8);
+    // Those that come back are measured, starting with one wave each like any other.
+    const auto trial = search.next();
+    CHECK(trial && trial->cfg.workers > 1 && trial->jobs == static_cast<size_t>(trial->cfg.workers));
+    if (trial) search.report(trial->cfg, trial->jobs, trial->jobs, 1.0);
+    CHECK(simulate(search, seconds).workers == 4);
+    CHECK(search.bring_back(8) == 1);
+    CHECK((simulate(search, seconds) == ExecConfig{8, 1}));
+  }
+  {
+    // Once back, a shape set aside again stays out: no going back and forth.
+    SuccessiveHalving search(candidate_configs(8, 8, 500), p);
+    search.set_aside_above(4, "too big");
+    CHECK(search.bring_back(8) == 1);
+    search.set_aside_above(4, "too big after all");
+    CHECK(search.fewest_set_aside() == 0 && search.bring_back(8) == 0);
+    CHECK(simulate(search, seconds).workers == 4);
+  }
+  {
+    // A shape that made the machine run short of memory is out for good, also if it had
+    // been set aside before.
+    SuccessiveHalving search(candidate_configs(8, 8, 500), p);
+    search.set_aside_above(4, "too big");
+    search.prune_workers_above(2, "memory pressure");
+    CHECK(search.fewest_set_aside() == 0 && search.bring_back(8) == 0);
+    CHECK(simulate(search, seconds).workers == 2);
+  }
+}
+
 // ------------------------------------------------------------------ profile store
 
 TEST(profile_store_round_trip) {

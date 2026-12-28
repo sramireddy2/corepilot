@@ -989,10 +989,10 @@ int cmd_sweep(Args& args) {
                                "would fit\n",
                                human_bytes(static_cast<uint64_t>(remembered_kb) * 1024), human_bytes(mem_free_kb * 1024),
                                fits, fits == 1 ? "" : "s");
-      search.prune_workers_above(fits, std::format("dropped: needs more than 85% of the {} that is free, at {} per "
-                                                   "job the last time",
-                                                   human_bytes(mem_free_kb * 1024),
-                                                   human_bytes(static_cast<uint64_t>(remembered_kb) * 1024)));
+      search.set_aside_above(fits, std::format("dropped: needs more than 85% of the {} that is free, at {} per "
+                                               "job the last time",
+                                               human_bytes(mem_free_kb * 1024),
+                                               human_bytes(static_cast<uint64_t>(remembered_kb) * 1024)));
     }
   }
   EnergyMeter meter = EnergyMeter::open();
@@ -1060,33 +1060,47 @@ int cmd_sweep(Args& args) {
     return s;
   };
 
+  // Shapes set aside because the jobs looked too big for them come back when the usual size
+  // says that they fit: the first jobs of a sweep need not be like the others.
+  const auto bring_back = [&] {
+    const int fits = exec.memory_fit();
+    if (fits <= 0 || search.bring_back(fits) == 0) return false;
+    std::cout << std::format("memory: a typical job now used {}: shapes with up to {} jobs at once are back in the "
+                             "running\n", human_bytes(static_cast<uint64_t>(exec.typical_job_kb()) * 1024), fits);
+    return true;
+  };
+
   double best_rate = 0;  // jobs per second of the fastest shape measured so far
-  while (!aborted && !exec.interrupted() && !pending.empty()) {
-    const auto trial = search.next();
-    if (!trial) break;
-    const size_t count = std::min(trial->jobs, pending.size());
-    // A trial that has already taken `patience` times as long as the best shape would
-    // need for the same jobs cannot win. Cut it short and put its jobs back in the queue.
-    WaveOptions wave;
-    if (o.patience > 0 && best_rate > 0) {
-      wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(count) / best_rate);
+  const auto explore = [&] {
+    while (!aborted && !exec.interrupted() && !pending.empty()) {
+      const auto trial = search.next();
+      if (!trial) break;
+      const size_t count = std::min(trial->jobs, pending.size());
+      // A trial that has already taken `patience` times as long as the best shape would
+      // need for the same jobs cannot win. Cut it short and put its jobs back in the queue.
+      WaveOptions wave;
+      if (o.patience > 0 && best_rate > 0) {
+        wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(count) / best_rate);
+      }
+      const WaveStats s = run(trial->cfg, count, std::format("explore r{}", trial->round), wave);
+      search.report(trial->cfg, s.completed(), s.succeeded, s.wall_s);
+      if (s.abandoned) {
+        search.drop(trial->cfg, std::format("abandoned: over {:g}x slower than the best so far", o.patience));
+      } else {
+        best_rate = std::max(best_rate, s.throughput());
+      }
+      if (const int fits = exec.memory_fit(); fits > 0) {
+        // Keep the jobs running at once inside 85% of the memory that was free, judged by
+        // a typical job so far.
+        search.set_aside_above(fits,
+                               std::format("dropped: needs more than 85% of the {} that was free, at {} per job",
+                                           human_bytes(mem_free_kb * 1024),
+                                           human_bytes(static_cast<uint64_t>(exec.typical_job_kb()) * 1024)));
+        bring_back();
+      }
     }
-    const WaveStats s = run(trial->cfg, count, std::format("explore r{}", trial->round), wave);
-    search.report(trial->cfg, s.completed(), s.succeeded, s.wall_s);
-    if (s.abandoned) {
-      search.drop(trial->cfg, std::format("abandoned: over {:g}x slower than the best so far", o.patience));
-    } else {
-      best_rate = std::max(best_rate, s.throughput());
-    }
-    if (const int fits = exec.memory_fit(); fits > 0) {
-      // Keep the jobs running at once inside 85% of the memory that was free, judged by
-      // a typical job so far.
-      search.prune_workers_above(fits,
-                                 std::format("dropped: needs more than 85% of the {} that was free, at {} per job",
-                                             human_bytes(mem_free_kb * 1024),
-                                             human_bytes(static_cast<uint64_t>(exec.typical_job_kb()) * 1024)));
-    }
-  }
+  };
+  explore();
 
   // Run everything that is left at the best shape, but keep checking it. A trial of a few
   // jobs can be lucky; once the chosen shape has finished three waves of jobs, its rate in
@@ -1102,60 +1116,87 @@ int cmd_sweep(Args& args) {
   // free was clearly faster. Fixed mode measures nothing, and --pin on or off, or a busy
   // machine, has settled the matter already.
   std::optional<PinCheck> pin_check;
-  if (o.pin == PinMode::Auto && o.mode != "fixed" && !aborted && !exec.interrupted() &&
-      resolve_placement(topo, selected, PinMode::Auto).confined()) {
-    if (const size_t each = pin_check_jobs(pending.size(), selected.workers); each > 0) {
-      WaveOptions wave;
-      if (o.patience > 0 && best_rate > 0) {
-        wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(each) / best_rate);
-      }
-      exec.set_pin(PinMode::Off);
-      const WaveStats loose = run(selected, each, "unpinned", wave);
-      exec.set_pin(PinMode::Auto);
-      // (A wave held up by memory pressure says nothing about pinning.)
-      const auto clean = [&](const WaveStats& s) {
-        return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 &&
-               s.paused_for_use == 0 && !aborted &&
-               !exec.interrupted();
-      };
-      if (clean(loose)) {
-        const WaveStats held = run(selected, each, "pinned", wave);
-        if (clean(held)) {
-          PinCheck check;
-          check.jobs_each = each;
-          check.pinned_rate = held.throughput();
-          check.unpinned_rate = loose.throughput();
-          check.pinned_kept = !unpinned_is_faster(check.pinned_rate, check.unpinned_rate);
-          pin_check = check;
-          if (!check.pinned_kept) {
-            o.pin = PinMode::Off;
-            exec.set_pin(PinMode::Off);
+  const auto check_pinning = [&] {
+    if (o.pin == PinMode::Auto && o.mode != "fixed" && !aborted && !exec.interrupted() &&
+        resolve_placement(topo, selected, PinMode::Auto).confined()) {
+      if (const size_t each = pin_check_jobs(pending.size(), selected.workers); each > 0) {
+        WaveOptions wave;
+        if (o.patience > 0 && best_rate > 0) {
+          wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(each) / best_rate);
+        }
+        exec.set_pin(PinMode::Off);
+        const WaveStats loose = run(selected, each, "unpinned", wave);
+        exec.set_pin(PinMode::Auto);
+        // (A wave held up by memory pressure says nothing about pinning.)
+        const auto clean = [&](const WaveStats& s) {
+          return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 &&
+                 s.paused_for_use == 0 && !aborted &&
+                 !exec.interrupted();
+        };
+        if (clean(loose)) {
+          const WaveStats held = run(selected, each, "pinned", wave);
+          if (clean(held)) {
+            PinCheck check;
+            check.jobs_each = each;
+            check.pinned_rate = held.throughput();
+            check.unpinned_rate = loose.throughput();
+            check.pinned_kept = !unpinned_is_faster(check.pinned_rate, check.unpinned_rate);
+            pin_check = check;
+            if (!check.pinned_kept) {
+              o.pin = PinMode::Off;
+              exec.set_pin(PinMode::Off);
+            }
+            std::cout << std::format("pinning check at {}: {:.1f} jobs/min pinned, {:.1f} unpinned: {}\n", selected.str(),
+                                     check.pinned_rate * 60.0, check.unpinned_rate * 60.0,
+                                     check.pinned_kept ? "jobs stay pinned" : "the rest are not pinned");
           }
-          std::cout << std::format("pinning check at {}: {:.1f} jobs/min pinned, {:.1f} unpinned: {}\n", selected.str(),
-                                   check.pinned_rate * 60.0, check.unpinned_rate * 60.0,
-                                   check.pinned_kept ? "jobs stay pinned" : "the rest are not pinned");
         }
       }
     }
-  }
+  };
+  check_pinning();
 
   WaveStats exploit;
   int switches = 0;
   size_t evidence_waves = 3;
   const int max_switches = 2 * static_cast<int>(search.arms().size());
   while (!aborted && !exec.interrupted() && !pending.empty()) {
+    if (bring_back()) {
+      // Compare again, now that more shapes can be. What was found about pinning holds for
+      // the shape it was measured at.
+      explore();
+      const ExecConfig next = search.best();
+      if (next != selected && pin_check) {
+        pin_check.reset();
+        o.pin = PinMode::Auto;
+        exec.set_pin(PinMode::Auto);
+      }
+      if (next != selected) {
+        selected = next;
+        check_pinning();
+      }
+      continue;
+    }
     const Arm* rival = switches < max_switches ? search.rival(selected) : nullptr;
     WaveOptions wave;
-    if (rival) {
-      const double threshold = (rival->solid() ? 0.85 : 0.6) * rival->throughput();
-      const size_t enough = std::max<size_t>(evidence_waves * static_cast<size_t>(selected.workers), 6);
-      wave.stop_early = [threshold, enough](const WaveStats& s, double elapsed_s) {
+    // While shapes are set aside, a finished job may show that one of them fits. It is worth
+    // stopping for if there is still work for several waves of it.
+    const int waiting = search.fewest_set_aside();
+    const size_t left = pending.size();
+    const double threshold = rival ? (rival->solid() ? 0.85 : 0.6) * rival->throughput() : 0.0;
+    const size_t enough = std::max<size_t>(evidence_waves * static_cast<size_t>(selected.workers), 6);
+    if (rival || waiting > 0) {
+      wave.stop_early = [&exec, threshold, enough, waiting, left](const WaveStats& s, double elapsed_s) {
+        if (waiting > 0 && exec.memory_fit() >= waiting && left - s.launched >= 4 * static_cast<size_t>(waiting)) {
+          return true;
+        }
         return s.succeeded >= enough && elapsed_s > 0 && static_cast<double>(s.succeeded) / elapsed_s < threshold;
       };
     }
     exploit = run(selected, pending.size(), "run", wave);
     if (!exploit.stopped_early) break;
-    search.replace(selected, exploit.succeeded, exploit.wall_s);
+    if (exploit.succeeded >= enough) search.replace(selected, exploit.succeeded, exploit.wall_s);
+    if (waiting > 0 && exec.memory_fit() >= waiting) continue;
     const ExecConfig next = search.best();
     // The dip did not last: over the whole wave this shape still leads. Ask for twice
     // the evidence before interrupting it again.

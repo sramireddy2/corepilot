@@ -209,7 +209,9 @@ std::optional<Trial> SuccessiveHalving::next() {
     if (!pending_.empty()) {
       const Arm& arm = arms_[pending_.front()];
       pending_.pop_front();
-      return Trial{arm.cfg, static_cast<size_t>(arm.cfg.workers) * waves_in_round(round_), round_};
+      // (One that came back late starts with a short trial too.)
+      const int round = arm.waves == 0 ? 1 : round_;
+      return Trial{arm.cfg, static_cast<size_t>(arm.cfg.workers) * waves_in_round(round), round};
     }
     if (!advance()) done_ = true;
   }
@@ -280,7 +282,19 @@ void SuccessiveHalving::drop(const ExecConfig& cfg, const std::string& reason) {
 }
 
 void SuccessiveHalving::prune_workers_above(int max_workers, const std::string& reason) {
-  // Never prune everything: the config with the fewest workers always stays.
+  remove_above(max_workers, reason, false);
+  // What was set aside for its size is now out for good as well.
+  for (auto& arm : arms_) {
+    if (arm.cfg.workers > max_workers) arm.set_aside = false;
+  }
+}
+
+void SuccessiveHalving::set_aside_above(int max_workers, const std::string& reason) {
+  remove_above(max_workers, reason, true);
+}
+
+void SuccessiveHalving::remove_above(int max_workers, const std::string& reason, bool may_return) {
+  // Never remove everything: the config with the fewest workers always stays.
   int fewest = 0;
   for (const auto& arm : arms_) {
     if (arm.alive && (fewest == 0 || arm.cfg.workers < fewest)) fewest = arm.cfg.workers;
@@ -288,9 +302,35 @@ void SuccessiveHalving::prune_workers_above(int max_workers, const std::string& 
   for (auto& arm : arms_) {
     if (arm.alive && arm.cfg.workers > max_workers && arm.cfg.workers > fewest) {
       arm.alive = false;
+      arm.set_aside = may_return;
       arm.note = reason;
     }
   }
+}
+
+int SuccessiveHalving::bring_back(int max_workers) {
+  int back = 0;
+  for (size_t i = 0; i < arms_.size(); ++i) {
+    Arm& arm = arms_[i];
+    if (!arm.set_aside || arm.came_back || arm.cfg.workers > max_workers) continue;
+    arm.set_aside = false;
+    arm.came_back = true;
+    arm.alive = true;
+    arm.note.clear();
+    ++back;
+    if (arm.waves == 0 && std::find(pending_.begin(), pending_.end(), i) == pending_.end()) pending_.push_back(i);
+  }
+  if (!pending_.empty()) done_ = false;
+  return back;
+}
+
+int SuccessiveHalving::fewest_set_aside() const {
+  int fewest = 0;
+  for (const auto& arm : arms_) {
+    if (!arm.set_aside || arm.came_back) continue;
+    if (fewest == 0 || arm.cfg.workers < fewest) fewest = arm.cfg.workers;
+  }
+  return fewest;
 }
 
 size_t pin_check_jobs(size_t jobs_left, int workers) {

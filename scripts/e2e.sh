@@ -456,6 +456,14 @@ if out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/
   fi
   hasnt "so nothing is stalled waiting for memory" "$out" '^memory pressure:'
   has "and every job runs" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
+  if [ "$ncpu" -ge 4 ]; then
+    # The very first job, on which the size of all is judged at first, is the only big one.
+    printf '{"jobs": [{"cmd": "%s --mode mem --work 2 --mem-mb 300"}, {"cmd": "%s --work 6 --serial 0.6", "repeat": 63}]}\n' "$PWD/$BURN" "$PWD/$BURN" > "$W/bigfirst.json"
+    out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/bigfirst.json" --no-learn --log-dir none 2>&1)
+    has "shapes dropped because of a big first job come back" "$out" '^memory: a typical job now used [0-9.]+ MiB: shapes with up to [0-9]+ jobs at once are back in the running'
+    has "and one that runs several at once is chosen" "$out" '^selected ([2-9]|[1-9][0-9]+)x[0-9]+:'
+    has "and every job of it runs" "$out" 'finished 64 of 64 jobs .*64 ok, 0 failed'
+  fi
   # The same sweep again, told to run eight at once: it remembers how big its jobs were.
   out=$(systemd-run --user --scope -q -p MemoryHigh=400M -p MemoryMax=2G "$PWD/$B" sweep --jobs "$W/big.json" --mode fixed --workers 8 --threads 1 --no-learn --log-dir none 2>&1)
   has "a sweep that comes back remembers the size of its jobs" "$out" "^memory: a typical job of this sweep used [0-9.]+ MiB the last time and [0-9.]+ MiB is free: 2 jobs at once would fit"

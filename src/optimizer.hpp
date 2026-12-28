@@ -67,6 +67,8 @@ struct Arm {
   size_t waves = 0;
   bool alive = true;
   std::string note;    // why it was dropped, if it was
+  bool set_aside = false;  // not dropped for good: jobs so far were too big for it
+  bool came_back = false;  // it was set aside before, and returned
 
   double throughput() const { return wall_s > 0 ? static_cast<double>(jobs) / wall_s : 0.0; }
   // At least two full waves of jobs: enough to trust the rate.
@@ -116,6 +118,18 @@ class SuccessiveHalving {
   // Drop candidates that run more jobs at once than memory allows.
   void prune_workers_above(int max_workers, const std::string& reason);
 
+  // The same going by the size of the jobs so far, which may turn out not to be that of the
+  // others: these candidates are only set aside.
+  void set_aside_above(int max_workers, const std::string& reason);
+
+  // Jobs are smaller than they looked: candidates set aside that run no more than this many
+  // at once are back in the running, and measured if they never were. Each comes back once
+  // at most, so a sweep of mixed sizes does not go back and forth. Returns how many did.
+  int bring_back(int max_workers);
+
+  // The fewest jobs at once of a candidate that could still come back; 0 if there is none.
+  int fewest_set_aside() const;
+
   // Highest measured throughput; among near-ties, the one using the fewest threads.
   ExecConfig best() const;
 
@@ -129,6 +143,7 @@ class SuccessiveHalving {
   bool advance();
   void choose_second();
   void skip_hopeless();
+  void remove_above(int max_workers, const std::string& reason, bool may_return);
   static size_t waves_in_round(int round) { return static_cast<size_t>(1) << (round - 1); }
 
   Params params_;

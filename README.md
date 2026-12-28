@@ -124,10 +124,16 @@ memory: a typical job of this sweep used 304.1 MiB the last time and 799.8 MiB i
 ```
 
 An adaptive sweep learns it from its first trial, which is a single job, and drops the
-shapes that would not fit before trying them (for good: if that first job happens to be
-the one huge one, only shapes that fit its size are tried). What is left blind is the first wave of a
-sweep seen for the first time that explores nothing (fixed mode, or too few jobs to
-compare shapes).
+shapes that would not fit before trying them. Should that first job have been a huge one
+among small ones, the shapes return once the usual size shows that they fit, and are
+measured then, each at most once:
+
+```
+memory: a typical job now used 53.5 MiB: shapes with up to 12 jobs at once are back in the running
+```
+
+What is left blind is the first wave of a sweep seen for the first time that explores
+nothing (fixed mode, or too few jobs to compare shapes).
 
 That wave is not blind either, because a job's memory is read while it runs, every tenth
 of a second:
@@ -253,7 +259,8 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
    been used (`--max-explore`). The first trial is a single job with the machine to
    itself, on as many threads as any candidate gives a job, so memory per job is known
    before many jobs run at once; shapes that would not fit in 85% of the memory that was
-   free (see *Fitting in memory* above) are dropped.
+   free (see *Fitting in memory* above) are dropped, and return if the jobs turn out to be
+   smaller than the first ones were.
 3. **Skipping shapes that cannot catch up.** That first job also sets a ceiling for the
    other shapes: jobs run several at once will not each be faster than one was alone, so
    `W` jobs at a time finish at most `W` jobs in the time that one took. The most
@@ -795,6 +802,24 @@ on memory for a moment, which the old rule avoided by running everything one at 
 first version took the usual size from the last 32 jobs and started them all together; it
 needed 9.8 s for the jobs of growing size, because the estimate lagged behind them.
 
+**A huge job first.** An adaptive sweep used to drop the shapes that would not fit its first
+job for good. Old and new in turns, first-time sweeps under the 800 MB limit, mean and range
+of four runs each (eight in the first row); the small jobs are three fifths serial where
+nothing else is said:
+
+| Sweep | Dropped for good | Coming back |
+|---|---|---|
+| One job of 600 MB, then 47 small ones | 23.7 s (21.7 to 26.2) | 13.4 s (11.5 to 17.4) |
+| The same with 119 small ones | 55.4 s (53.9 to 57.7) | 24.4 s (21.8 to 26.9) |
+| Eight times one of 300 MB and five small ones | 15.2 s (14.8 to 15.7) | 10.9 s (8.7 to 12.0) |
+| Sixteen times one of 300 MB and two small ones | 18.8 s (14.7 to 21.8) | 19.4 s (17.0 to 21.0) |
+| Six Python jobs of 500 MB, then 42 of 50 MB | 12.0 s (11.6 to 12.6) | 12.1 s (11.9 to 12.6) |
+| One job of 600 MB, then 47 that stream over 50 MB | 7.9 s (6.6 to 9.3) | 9.2 s (8.2 to 11.0) |
+| 48 jobs of 300 MB | 6.9 s (6.5 to 7.3) | 6.6 s (6.1 to 7.2) |
+
+Where one job at a time is as good as any other shape, as with the jobs that stream over
+memory, measuring the others is time lost: the price every sweep without a huge job pays.
+
 **Jobs that grow slowly.** Python jobs that take four seconds to come to 320 MB, eight of
 them, 800 MB limit. Some load their data steadily; others work for a second and a half on
 30 MB first:
@@ -938,7 +963,7 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 | Topology-aware placement | Planned for the machines above, and checked by hand and in the end-to-end suite on real SMT, hybrid, multi-socket and many-node layouts. **Not shown to be faster on real cores.** The two measurements there are, on the development laptop from Windows with other programs using half or more of the CPUs, had confined jobs getting 10 to 60 percent less done a second than jobs left to the scheduler (see [Measured on this machine](#measured-on-this-machine)); an idle machine has not been measured. The `corepilot` binary itself has placed jobs on SMT and multi-socket machines only in emulation: `scripts/vm_test.sh` boots a kernel on two sockets with SMT, one socket with SMT and four sockets, and every job there is confined by the kernel to the CPUs planned for it. That shows the placement working, not how fast it is. Following those measurements, `--pin auto` leaves jobs unpinned while other programs are using a tenth or more of the CPUs; that is checked with real busy loops in the end-to-end suite and in the emulated machines, and its effect on speed is not measured. An adaptive or grid sweep now also measures the chosen shape pinned and unpinned and keeps what is faster, so pinning no longer rests on the assumption; on this machine's virtual CPUs the two came out within 3% in three sweeps and 11% in favour of unpinned in one |
 | Application detection and environment | Works; checked on the real thing for XGBoost, scikit-learn, NumPy, Polars, PyTorch, TensorFlow, R with data.table, Julia, the JVM, Go, Rust with Rayon, LightGBM, Numba, CMake, make and plain Python: each job reported the thread count it was given, or kept that many cores busy; and for CatBoost and DuckDB, which read no variable, with a script that passes on `COREPILOT_THREADS`. **Not run:** MPI, and a Cargo build obeying `CARGO_BUILD_JOBS` (the variable is set; its effect was not observed) |
 | Time, CPU time, memory, context switches, page faults | Works everywhere (wait4 rusage) |
-| Hardware counters (cycles, instructions, cache and branch misses) | Implemented, including one event per PMU on hybrid CPUs. **Cannot be run under WSL2:** the hypervisor hides the counters (the CPU itself reports none through CPUID), and nothing inside the VM changes that. The software events, which use the same machinery, are tested |
+| Hardware counters (cycles, instructions, cache and branch misses) | Implemented, including one event per PMU on hybrid CPUs. **Cannot be run under WSL2:** the hypervisor hides the counters (the CPU itself reports none through CPUID), and nothing inside the VM changes that. Checked by the end-to-end tests on a virtual machine of GitHub's with an Intel Xeon that shows its counters (others of theirs do not): twice the work takes twice the instructions, and two threads sharing it are both counted. **Not tested:** hybrid CPUs. The software events, which use the same machinery, are tested |
 | Energy | RAPL counters and the battery gauge. The battery path is measured for real on the development laptop and agrees with Windows' own reading; **the RAPL path is tested only against a synthetic counter tree**, since WSL2 has no RAPL |
 | Process control | fork/exec, process groups, pidfd + epoll, signalfd, timerfd, affinity, timeouts |
 | A control group for each job | Works where systemd runs a user's units and the kernel has cgroup v2 with `cgroup.kill` (Linux 5.14); tested under WSL2 with systemd 255, in the suites and with real jobs, and in the suites from a login session of a native Ubuntu 24.04 on a virtual machine of GitHub's (there only if the user lingers); see [Measured on this machine](#measured-on-this-machine). **Not tested:** a `Delegate=yes` system service, older systemd. Without any of these a sweep works as before |
