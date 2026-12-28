@@ -710,3 +710,7 @@ scripts/fetch_hwloc_machines.sh, check_machines.py
 scripts/vm_test.sh   run the real binary on emulated SMT and multi-socket machines
 tests/vm/            what goes into those machines: init, the test script, the packer
 ```
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
