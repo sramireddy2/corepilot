@@ -363,6 +363,35 @@ else
   skipped "energy of a sweep" "no readable energy counters, and not running on battery"
 fi
 
+echo "== performance counters"
+info=$($B info 2>&1)
+has "info says whether counters can be read" "$info" '^Perf +hardware counters: (available|unavailable - .+)'
+# counted WORK THREADS: the instructions a run of burn is said to take, as a plain number.
+counted() { $B run --threads "$2" --no-learn -- "$BURN" --work "$1" 2>&1 | awk '/^instructions /{gsub(",", "", $2); print $2}'; }
+# about A B FACTOR: whether B is FACTOR times A, to a tenth.
+about() { awk -v a="${1:-0}" -v b="${2:-0}" -v f="$3" 'BEGIN{exit !(a > 0 && b > 0.9 * f * a && b < 1.1 * f * a)}'; }
+if printf '%s' "$info" | grep -Eq '^ +software counters: available' &&
+   [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -le 1 ]; then
+  has "a run counts its moves between CPUs" "$($B run --threads 2 --no-learn -- "$BURN" --work 4 2>&1)" '^cpu migrations +[0-9,]+$'
+else
+  skipped "software counters of the kernel" "kernel.perf_event_paranoid is above 1, or there are none"
+fi
+if printf '%s' "$info" | grep -Eq '^Perf +hardware counters: available'; then
+  once=$(counted 8 1); twice=$(counted 16 1); shared=$(counted 8 2)
+  if about "$once" "$twice" 2; then ok "twice the work takes twice the instructions"
+  else bad "twice the work takes twice the instructions" "$once and $twice"; fi
+  if about "$once" "$shared" 1; then ok "two threads sharing the work are both counted"
+  else bad "two threads sharing the work are both counted" "$once alone, $shared together"; fi
+  out=$($B run --threads 1 --no-learn -- "$BURN" --work 8 2>&1)
+  if printf '%s\n' "$out" | awk '/^IPC /{seen = $2 > 0.1 && $2 < 10} END{exit !seen}'; then ok "instructions per cycle are plausible"
+  else bad "instructions per cycle are plausible" "$out"; fi
+  hasnt "--no-perf counts nothing" "$($B run --threads 1 --no-learn --no-perf -- "$BURN" --work 1 2>&1)" '^instructions '
+  printf '{"jobs": [{"cmd": "%s --work 4", "repeat": 4}]}\n' "$BURN" > "$W/counted.json"
+  has "a sweep shows them too" "$($B sweep --jobs "$W/counted.json" --mode fixed --workers 2 --no-learn --log-dir none 2>&1)" '^ +run .* IPC [0-9.]+'
+else
+  skipped "hardware counters" "$(printf '%s\n' "$info" | sed -n 's/^Perf *hardware counters: unavailable - //p' | cut -c1-90)"
+fi
+
 echo "== shapes that cannot catch up"
 if [ "$ncpu" -ge 4 ]; then
   # Nine tenths of each job stay on one thread, so one job alone on every thread is far
