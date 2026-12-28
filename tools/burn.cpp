@@ -102,6 +102,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "burn: invalid arguments\n");
     return 2;
   }
+  if (serial > 0 && mode != "cpu") {
+    std::fprintf(stderr, "burn: --serial works with --mode cpu only\n");
+    return 2;
+  }
 
   const int threads = thread_count();
   std::vector<double> results(static_cast<size_t>(threads), 0.0);

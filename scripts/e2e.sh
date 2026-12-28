@@ -366,9 +366,8 @@ fi
 echo "== shapes that cannot catch up"
 if [ "$ncpu" -ge 4 ]; then
   # Nine tenths of each job stay on one thread, so one job alone on every thread is far
-  # from fast enough for one job at a time to match many at once. (With half, it was close
-  # enough to be measured on two cores with two threads each.)
-  printf '{"jobs": [{"cmd": "%s --mode omp --work 15 --serial 0.9", "repeat": 48}]}\n' "$BURN" > "$W/serial.json"
+  # from fast enough for one job at a time to match many at once, on two cores already.
+  printf '{"jobs": [{"cmd": "%s --mode cpu --work 15 --serial 0.9", "repeat": 48}]}\n' "$BURN" > "$W/serial.json"
   out=$($B sweep --jobs "$W/serial.json" --no-learn --log-dir none 2>&1); code=$?
   is "a sweep of mostly serial jobs exits 0" $code 0
   has "a shape that could not catch up is skipped without being measured" "$out" ' 0 jobs .* skipped: at most [0-9.]+ jobs/min'
