@@ -87,6 +87,41 @@ Each job's output is in `corepilot-logs/`, one file per job. The next sweep with
 - If you know the shape you want, `--mode fixed --workers 8 --threads 1` skips the search.
 - For a single command, `corepilot run -- python3 train.py` finds a good thread count over
   the first few runs and remembers it.
+- If you can edit the script and it already runs its jobs in parallel, you may not need
+  CorePilot: see [When you do not need it](#when-you-do-not-need-it).
+
+## When you do not need it
+
+A Python script that starts its own pool of workers, about one for each CPU, usually needs
+one thing: a single library thread in each worker. That is a small change, made once:
+
+```python
+from multiprocessing import Pool
+from threadpoolctl import threadpool_limits    # comes with scikit-learn
+
+def one_thread():
+    threadpool_limits(1)
+
+if __name__ == "__main__":
+    with Pool(8, initializer=one_thread) as pool:
+        ...
+```
+
+Import NumPy, scikit-learn and the like at the top of the script: the limit only reaches
+libraries that are loaded when it is set.
+
+If you would rather not edit it, `OMP_NUM_THREADS=1 python3 simulate.py` does the same for
+most libraries built on OpenMP or OpenBLAS.
+
+On a real simulation (24 data sets, scikit-learn models fitted to each, a pool of 6), one
+thread each took 58 s under WSL2, where the script as it was had not finished after 445 s.
+CorePilot, running the same 24 as separate jobs, took 57 and 65 s: no better than the small
+change. On Windows itself the change saved much less, 103 s against 126 s. The results were
+the same to the last digit ([details](docs/measurements.md#a-simulation-with-its-own-pool)).
+
+CorePilot is for the rest: programs you cannot or do not want to change, jobs that are
+separate commands, jobs that may not all fit in memory, and cases where one thread each is
+not clearly right, such as a few large jobs on many cores.
 
 ## Build
 

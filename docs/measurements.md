@@ -22,6 +22,7 @@ direction on a dedicated Linux machine, and a smaller size.
 - [A huge job first](#a-huge-job-first)
 - [Jobs that grow slowly](#jobs-that-grow-slowly)
 - [One job too many](#one-job-too-many)
+- [A simulation with its own pool](#a-simulation-with-its-own-pool)
 
 ## Whole sweeps
 
@@ -479,3 +480,49 @@ To repeat the sweeps (any Python with the three libraries will do):
 ```bash
 PYTHON=/path/to/venv/bin/python build/corepilot sweep --jobs examples/xgb_sweep.json
 ```
+
+## A simulation with its own pool
+
+Someone's real work instead of an example: a Python simulation that makes up many data sets
+and fits scikit-learn logistic regressions to each, in a `multiprocessing` pool of 6. Its
+workers left the libraries at their defaults, 8 threads each on 8 CPUs.
+
+One data set alone, under WSL2:
+
+| Library threads | Time | CPU time |
+|---|---|---|
+| 1 | 6.2 s | 7.5 s |
+| 2 | 6.8 s | 14.4 s |
+| 8, the default | 22.7 s | 145.6 s |
+
+Then 24 of them, under WSL2 on battery:
+
+| How they were run | Time |
+|---|---|
+| The script as it was, pool of 6 | not finished when stopped at 445 s |
+| The same with `OMP_NUM_THREADS=1` | 58.2 s |
+| Pool of 8 with `OMP_NUM_THREADS=1` | 60.3 s |
+| `corepilot sweep`, each data set a job of its own, two runs | 56.6 s and 65 s |
+
+Both sweeps used `8x1` without a search, because 24 jobs are too few for one. The second
+also made the pinning check, which had pinned jobs 15% slower.
+
+So all of the gain comes from one thread for each worker, and the script can see to that
+itself: `threadpool_limits(1)` in the pool's initializer. Six runs covering every kind of
+simulation in the script gave 821 values, all exactly equal with the limit and without.
+
+On Windows itself, without WSL2, the same change to the script gains much less. The same 24
+data sets, pool of 6, old and new in turns, plugged in, with other programs using about a
+quarter of the CPUs when it began:
+
+| Round | As it was | One thread each |
+|---|---|---|
+| 1 | 137 s | 104 s |
+| 2 | 122 s | 105 s |
+| 3 | 118 s | 99 s |
+| Mean | 126 s | 103 s |
+
+That is 18% less time. Why Windows suffers so much less was not looked into. Threads
+spinning on virtual CPUs that the host takes away, described at the top, is a likely part of
+it; the libraries are probably built differently there as well. The times of the two systems
+should not be compared with each other: the power supply and the load differed.
