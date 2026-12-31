@@ -230,9 +230,9 @@ WSL2 cannot place a job on a real core, so
 `tools/windows_placement_compare.ps1` does it from Windows: it runs batches of equal
 jobs with each job's threads confined to the CPUs CorePilot plans for this processor,
 then the same batch left to the Windows scheduler, then on a deliberately poor choice of
-CPUs. It has been run twice, each time twice through, and neither time on an idle
-machine. First on battery at 19% with Windows' energy saver on and other programs using
-about half the CPUs. Seconds for the batch, both passes:
+CPUs. It has been done three times, never on an idle machine. The first two runs went twice
+through the batches. First on battery at 19% with Windows' energy saver on and other programs
+using about half the CPUs. Seconds for the batch, both passes:
 
 | Batch | CorePilot's CPUs | Left to Windows | Poor choice |
 |---|---|---|---|
@@ -253,7 +253,7 @@ CPUs:
 | 16 jobs, 8 at once, 1 thread | 1.23, 1.33 | 1.09, 0.88 | |
 | 12 memory-bound jobs, 4 at once | 2.13, 1.87 | 1.55, 1.39 | 1.80, 1.64 (efficiency cores) |
 
-Confining the jobs lost to the Windows scheduler in every batch of both runs, getting 10
+Confining the jobs lost to the Windows scheduler in every batch of these two runs, getting 10
 to 60 percent fewer jobs done a second, and CorePilot's choice of CPUs was not reliably
 better than the poor one.
 Two things are visible in the per-job times. A job confined to a CPU that another
@@ -262,13 +262,35 @@ ones: in the second run the jobs on CPUs 0 and 1 took 0.65 to 1.5 s and those on
 and 3, which nothing else was using, 0.35 to 0.40 s. And on this processor a
 performance core with nothing else on it was no faster at this work than an efficiency
 core (0.35 to 0.40 s a job against 0.30 to 0.38 s), so keeping jobs on the performance
-cores bought nothing. What neither run shows is how the placements do on an idle
-machine, which is the case they are planned for; that run is still to be done. What
-they do show is that on a machine busy with other work confinement is a cost: use
-`--pin off` there. Since then `--pin auto` checks what else is running and does that by
-itself (see [How the hardware is used](../README.md#how-the-hardware-is-used)). Note that under WSL2
-it cannot see Windows programs such as the ones in these two runs, only what runs inside
-WSL.
+cores bought nothing.
+
+The third run was the quietest, and the most careful: plugged in, eight rounds, the batches
+in a fresh random order each round. Other programs were using 19 to 33 percent of the CPUs,
+most of it one long-running program with a single busy thread: before the rounds CPU 1 was
+busy 61 to 78 percent of the time, CPU 2 39 to 63 percent and the others mostly under 25.
+Median seconds for the batch, and the median over the rounds of pinned against unpinned in
+the same round:
+
+| Batch | CorePilot's CPUs | Left to Windows | Poor choice | Pinned against unpinned |
+|---|---|---|---|---|
+| 16 jobs, 4 at once, 1 thread | 1.06 | 0.89 | 0.91 (efficiency cores) | 21% longer, in 8 of 8 rounds |
+| 8 jobs, 2 at once, 4 threads | 1.33 | 1.13 | 1.24 (each job on both kinds) | 16% longer, 8 of 8 |
+| 12 jobs, 4 at once, 2 threads | 0.94 | 0.89 | 0.97 (each job on both kinds) | 8% longer, 6 of 8 |
+| 16 jobs, 8 at once, 1 thread | 0.70 | 0.59 | | 17% longer, 8 of 8 |
+| 12 memory-bound jobs, 4 at once | 1.11 | 1.10 | 1.25 (efficiency cores) | 3% longer, 5 of 8 |
+
+One CPU's worth of other work was enough. The compute jobs whose CPUs included CPU 1 took 15 to
+35 percent longer than unpinned ones, and the batch waits for them. Pinned jobs clear of both
+CPUs took between 8% less and 5% more time than unpinned ones, which had to share all the CPUs
+with that program. So there is no sign of a large gain waiting on an idle machine, but that is a
+hint and not a measurement: the placements are planned for an idle machine, and that run is
+still to be done.
+
+What the three runs do show is that beside other work confinement is a cost, already with one
+CPU's worth of it: use `--pin off` there. Since the first two, `--pin auto` checks what
+else is running and does that by itself (see
+[How the hardware is used](../README.md#how-the-hardware-is-used)). Note that under WSL2 it
+cannot see Windows programs such as the ones in these runs, only what runs inside WSL.
 
 ## Skipping shapes that cannot catch up
 
