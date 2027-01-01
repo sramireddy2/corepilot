@@ -51,14 +51,15 @@ struct Probe {
 // threads than the probe had, where a job might well be faster.
 std::optional<double> rate_ceiling(const Probe& probe, const ExecConfig& cfg);
 // Whether confining jobs to chosen CPUs pays is measured as well, once a shape is chosen:
-// some jobs are run left to the kernel, then as many confined. This is how many jobs to
-// run each way: two waves of them if plenty are left, one if enough are, and none when
-// so few remain that the answer could not pay for itself.
+// some jobs are run left to the kernel, then as many confined, and if that was faster both
+// are done once more. This is how many jobs to run each way, each time: two waves of them
+// if plenty are left, one if enough are, and none when so few remain that the answer could
+// not pay for itself.
 size_t pin_check_jobs(size_t jobs_left, int workers);
 
-// Unconfined jobs must be clearly faster (by more than a twentieth) to give up a layout
-// that is the same on every run.
-bool unpinned_is_faster(double pinned_jobs_per_s, double unpinned_jobs_per_s);
+// Confined jobs must be clearly faster (by more than a twentieth) to be kept. Wherever it was
+// measured on real cores they were slower, and they cannot move out of another program's way.
+bool pinned_is_faster(double pinned_jobs_per_s, double unpinned_jobs_per_s);
 
 struct Arm {
   ExecConfig cfg;

@@ -436,22 +436,31 @@ TEST(search_skips_shapes_that_cannot_win) {
     CHECK(search.skipped_by_prediction() == 0);
   }
 }
+TEST(only_tbb_goes_by_its_cpus_alone) {
+  CHECK(needs_confining(report_for({"tbb"})));
+  CHECK(needs_confining(report_for({"openmp", "tbb"})));
+  CHECK(!needs_confining(report_for({"openmp", "blas", "duckdb"})));
+  CHECK(!needs_confining(AppReport{}));
+}
 TEST(pin_check_sizes_and_verdict) {
-  // Two waves each way when at least six are left, one when at least three, else none.
-  CHECK(pin_check_jobs(48, 8) == 16);
-  CHECK(pin_check_jobs(47, 8) == 8);
-  CHECK(pin_check_jobs(24, 8) == 8);
-  CHECK(pin_check_jobs(23, 8) == 0);
-  CHECK(pin_check_jobs(6, 1) == 2);
-  CHECK(pin_check_jobs(5, 1) == 1);
-  CHECK(pin_check_jobs(2, 1) == 0);
-  CHECK(pin_check_jobs(10, 0) == 2);
+  // Two waves each way when at least twelve are left, one when at least six, else none: done
+  // twice, the check leaves a third of them.
+  CHECK(pin_check_jobs(96, 8) == 16);
+  CHECK(pin_check_jobs(95, 8) == 8);
+  CHECK(pin_check_jobs(48, 8) == 8);
+  CHECK(pin_check_jobs(47, 8) == 0);
+  CHECK(pin_check_jobs(12, 1) == 2);
+  CHECK(pin_check_jobs(11, 1) == 1);
+  CHECK(pin_check_jobs(5, 1) == 0);
+  CHECK(pin_check_jobs(12, 0) == 2);
   CHECK(pin_check_jobs(0, 4) == 0);
-  // Unpinned has to win by more than a twentieth.
-  CHECK(!unpinned_is_faster(10.0, 9.0));
-  CHECK(!unpinned_is_faster(10.0, 10.4));
-  CHECK(unpinned_is_faster(10.0, 10.6));
-  CHECK(!unpinned_is_faster(0.0, 0.0));
+  // Pinned has to win by more than a twentieth.
+  CHECK(!pinned_is_faster(9.0, 10.0));
+  CHECK(!pinned_is_faster(10.0, 10.0));
+  CHECK(!pinned_is_faster(10.4, 10.0));
+  CHECK(pinned_is_faster(10.6, 10.0));
+  CHECK(!pinned_is_faster(0.0, 0.0));
+  CHECK(!pinned_is_faster(10.0, 0.0));
 }
 
 TEST(pressure_lines) {
@@ -862,7 +871,11 @@ TEST(placement_on_a_hybrid_cpu) {
   // between two jobs.
   CHECK((plan_placement(t, {5, 2}).cpus == Sets{{0, 1}, {2, 3}, {4, 6}, {8, 9}, {10, 11}}));
 
-  // Too many threads: not confined, unless pinning is forced.
+  // Nothing is confined until pinning is asked for or was measured to be faster.
+  CHECK(!resolve_placement(t, {4, 1}, PinMode::Auto).confined());
+  CHECK(resolve_placement(t, {4, 1}, PinMode::On).cpus == four.cpus);
+
+  // Too many threads: a plan leaves them unconfined, and pinning them anyway shares out the CPUs.
   const Placement over = plan_placement(t, {13, 1});
   CHECK(over.oversubscribed && !over.confined());
   CHECK(!resolve_placement(t, {13, 1}, PinMode::Auto).confined());

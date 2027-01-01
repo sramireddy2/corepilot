@@ -26,9 +26,9 @@
 namespace corepilot {
 
 enum class PinMode {
-  Auto,  // confine each job to its own CPUs whenever every thread can have one
-  On,    // also when oversubscribed
-  Off,   // leave everything to the kernel scheduler
+  Auto,  // leave jobs to the kernel scheduler until confining them was measured to be faster
+  On,    // confine each job to its own CPUs, also when oversubscribed
+  Off,   // leave everything to the kernel scheduler, and do not measure
 };
 
 // The CPU sets jobs of this shape would be confined to, after applying the pin mode.

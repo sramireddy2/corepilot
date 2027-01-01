@@ -3,7 +3,7 @@
 # scripts/vm_test.sh, which reads what this prints). The kernel command line names the
 # shapes to try: cp.shapes=2x8,4x2
 shapes=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^cp.shapes=//p' | tr ',' ' ')
-# With --pin auto corepilot leaves jobs unpinned while other programs keep the CPUs busy.
+# With --pin auto corepilot does not try pinning while other programs keep the CPUs busy.
 # The sections below are about a quiet machine, so it is told this one is; "quiet" and
 # "busy" further down let it measure.
 export COREPILOT_OTHER_LOAD=0
@@ -30,13 +30,13 @@ echo "job allowed=$allowed omp=$OMP_NUM_THREADS threads=$threads on=$(echo $on |
 wait $pid
 EOF
 
-fixed() {  # fixed WORKERSxTHREADS [extra corepilot options]: plan it, run it, compare
+fixed() {  # fixed WORKERSxTHREADS [extra corepilot options]: plan it, run it pinned, compare
   local shape=$1 workers=${1%x*} threads=${1#*x}
   shift
   echo "{\"name\": \"vm\", \"jobs\": [{\"cmd\": \"sh /tmp/where.sh 6 1\", \"repeat\": $((workers * 2))}]}" > /tmp/jobs.json
   rm -rf /tmp/logs
   corepilot detect --shape "$shape" --jobs /tmp/jobs.json | grep -E 'placement|job slot' | sed 's/^ *//'
-  corepilot sweep --jobs /tmp/jobs.json --mode fixed --workers "$workers" --threads "$threads" --no-learn --log-dir /tmp/logs "$@" > /tmp/sweep.out 2>&1
+  corepilot sweep --jobs /tmp/jobs.json --mode fixed --workers "$workers" --threads "$threads" --pin on --no-learn --log-dir /tmp/logs "$@" > /tmp/sweep.out 2>&1
   echo "sweep exit $?"
   grep -hE '^job ' /tmp/logs/*.log | sort | uniq -c | sed 's/^ *//'
   planned=$(corepilot detect --shape "$shape" --jobs /tmp/jobs.json | sed -n 's/.*job slot [0-9]*: CPUs //p' | sort | tr '\n' ' ')
@@ -60,7 +60,8 @@ corepilot sweep --jobs /tmp/adaptive.json --no-learn --log-dir none 2>&1 | tail 
 echo "adaptive exit ${PIPESTATUS[0]}"
 
 echo "=== run"
-corepilot run --threads 2 --no-learn -- sh -c 'echo "run allowed=$(grep Cpus_allowed_list /proc/self/status | cut -f2) omp=$OMP_NUM_THREADS"' 2>&1 | grep -E "^run allowed"
+corepilot run --threads 2 --pin on --no-learn -- sh -c 'echo "run allowed=$(grep Cpus_allowed_list /proc/self/status | cut -f2) omp=$OMP_NUM_THREADS"' 2>&1 | grep -E "^run allowed"
+corepilot run --threads 2 --no-learn -- sh -c 'echo "run-auto allowed=$(grep Cpus_allowed_list /proc/self/status | cut -f2) omp=$OMP_NUM_THREADS"' 2>&1 | grep -E "^run-auto allowed"
 
 echo "=== affinity"
 taskset -c 2-5 corepilot info | grep -E '^Usable'
@@ -93,7 +94,7 @@ echo '{"name": "vm-busy", "jobs": [{"cmd": "echo busy-job allowed=$(grep Cpus_al
 (
   unset COREPILOT_OTHER_LOAD
   corepilot info | grep -E '^Load' | sed 's/^/busy /'
-  corepilot sweep --jobs /tmp/busy.json --mode fixed --workers 2 --threads 1 --no-learn --log-dir /tmp/busy-auto 2>&1 | grep -E '^not pinning|^placement'
+  corepilot sweep --jobs /tmp/busy.json --max-workers 2 --no-learn --log-dir /tmp/busy-auto 2>&1 | grep -E '^not pinning|^placement'
   sort /tmp/busy-auto/*.log | uniq -c | sed 's/^ *[0-9]* /auto /'
   corepilot sweep --jobs /tmp/busy.json --mode fixed --workers 2 --threads 1 --no-learn --pin on --log-dir /tmp/busy-on 2>&1 | grep -E '^not pinning|^placement' | sed 's/^/pin-on /'
   sort /tmp/busy-on/*.log | uniq -c | sed 's/^ *[0-9]* /pin-on /'

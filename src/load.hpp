@@ -4,8 +4,8 @@
 // A job confined to chosen CPUs cannot move off one that another program starts using,
 // and the kernel cannot move it either. Measured on real cores, confined jobs on a
 // machine half busy with other work got 10 to 60 percent less done than jobs left to the
-// scheduler. So with --pin auto, jobs are confined only when the machine is otherwise
-// quiet.
+// scheduler. So with --pin auto, confining them is not even tried unless the machine is
+// otherwise quiet.
 
 #include <cstdint>
 #include <map>

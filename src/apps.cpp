@@ -776,6 +776,8 @@ std::string runtime_control(std::string_view id) {
 
 // ------------------------------------------------------------------ environment
 
+bool needs_confining(const AppReport& apps) { return apps.has("tbb"); }
+
 bool wants_passive_waiting(const EnvContext& ctx) {
   // An idle OpenMP thread normally spins for a while before sleeping. That is the faster
   // choice only when the thread owns its CPU. A spinning thread that shares one keeps

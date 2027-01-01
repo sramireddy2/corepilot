@@ -152,7 +152,7 @@ the discovered hardware alone, for scripts.
 
 Runs nothing. Prints what the jobs were recognised as and why, anything in them CorePilot
 cannot steer from outside, the shapes a sweep would compare, and for one shape
-(`--shape 4x2`) the CPUs each job would be confined to and every variable that would be
+(`--shape 4x2`) the CPUs each job would get if pinned and every variable that would be
 set. Use it to check a workload before spending time on it.
 
 ### `corepilot run -- COMMAND`
@@ -162,8 +162,9 @@ memory, context switches, page faults, and (where the hardware allows) cycles,
 instructions, IPC, cache misses per 1000 instructions and branch miss rate.
 
 It sets the thread-count variables of every runtime it knows (see
-[Application integrations](#application-integrations)) and confines the command to the
-best CPUs for its thread count: performance cores first, one thread per physical core.
+[Application integrations](#application-integrations)). With `--pin on` it also confines the
+command to the best CPUs for its thread count: performance cores first, one thread per
+physical core.
 With `--threads auto` (the default) each run of the same command tries the next untried
 thread count; once all candidates have been measured it uses the fastest. A command
 recognised as single-threaded Python gets one thread without any trials. `--threads N`
@@ -385,15 +386,18 @@ A *shape* is written `WxT`: W jobs at once, T threads each.
    the one keeping fewer threads busy wins: same speed, less heat.
 6. **Pinned or not.** Whether confining jobs to chosen CPUs pays is measured as well. At
    the chosen shape, two waves of jobs run left to the kernel, then two waves confined
-   (one each when fewer than six waves of jobs are left, none when fewer than three).
-   Jobs stay confined unless leaving them free was more than 5% faster:
+   (one each when fewer than twelve waves of jobs are left, none when fewer than six).
+   If the confined ones were more than 5% faster, both are done again the other way round,
+   and only if they win again are the rest confined. Once is not enough: two batches of the
+   same jobs easily differ by a tenth.
 
    ```
-   pinning check at 8x1: 155.6 jobs/min pinned, 155.8 unpinned: jobs stay pinned
+   pinning check at 8x1: 155.6 jobs/min pinned, 155.8 unpinned: jobs stay unpinned
    ```
 
    `--pin on` and `--pin off` skip this, as does `--mode fixed`, which measures nothing,
-   and a machine already found busy with other work, where jobs are not confined anyway.
+   and a machine already found busy with other work. All but `--pin on` leave the jobs to
+   the kernel.
 7. **Self-correction.** The remaining jobs run at the chosen shape. Once three waves have
    finished, their rate is compared with the runner-up's; if the chosen shape is clearly
    behind, CorePilot stops starting jobs at that shape and moves the rest to the rival.
@@ -428,32 +432,41 @@ by size.
 | CPU affinity | `sched_getaffinity` | Only CPUs this process may use are counted or assigned |
 | cgroup v2 limits | `cpu.max`, `memory.max` of this group and its parents | A CPU quota caps the thread budgets (a container limited to 2 CPUs on a 64-CPU host gets shapes for 2 threads, not 64). The memory limit replaces physical RAM when deciding how many jobs fit |
 
-With `--pin auto` (the default) each job is confined to its own set of CPUs whenever every
-thread can have one. The kernel already prefers idle cores over SMT siblings and
-performance over efficiency cores when it places a waking thread [5]; confinement adds
-that jobs stop migrating into each other's caches, that the same shape is laid out the
-same way every time, and that runtimes which size themselves from the affinity mask
-(OpenMP, OpenBLAS, joblib, Go, Rust, the JVM, Python 3.13) see exactly their share.
-Shapes with more threads than CPUs are left to the kernel.
+The CPUs planned this way are used only if that pays. With `--pin auto` (the default) jobs
+are left to the kernel, and an adaptive or grid sweep with enough jobs tries the chosen shape
+both ways and keeps the faster (see [How adaptive mode decides](#how-adaptive-mode-decides)).
+A single command, a fixed sweep and a sweep of few jobs measure nothing and confine nothing.
+Jobs used to be confined unless that proved slower; that was turned round after confined jobs
+lost to the scheduler in every measurement on real cores, the last on a nearly idle laptop
+(see [the measurements](docs/measurements.md#placements-on-the-laptops-real-cores)). The
+kernel already prefers idle cores over SMT siblings and performance over efficiency cores
+when it places a waking thread [5].
 
-Jobs are also left unconfined when the machine is busy with other work, because a job
+`--pin on` confines every job from the start. Besides the placement itself, runtimes that
+size themselves from the affinity mask (OpenMP, OpenBLAS, joblib, Go, Rust, the JVM, Python
+3.13) then see exactly their share. CorePilot tells the ones it knows their share in other
+ways too, with one exception: oneTBB has no variable for its thread count, so `--pin auto`
+does confine jobs that use it. For a program CorePilot does not know that starts a thread for
+every CPU it may use, `--pin on` does the same. `--pin off` never confines and never tries.
+
+Pinning is not tried when the machine is busy with other work, because a job
 tied to a CPU another program is using cannot move, and neither can the kernel move it.
-Before starting anything, `run` and `sweep` read `/proc/stat` twice, 0.2 s apart, and add
-up how much of the usable CPUs was in use. If that is at least a tenth of them (and at
-least half a CPU), `--pin auto` does not confine, and says so:
+Before starting anything, a sweep that could try it reads `/proc/stat` twice, 0.2 s apart,
+and adds up how much of the usable CPUs was in use. If that is at least a tenth of them (and
+at least half a CPU), `--pin auto` does not confine, and says so:
 
 ```
 not pinning: other programs are using about 3.4 of 8 CPUs, and pinned jobs cannot move out of their way (--pin on pins them anyway)
 ```
 
 `corepilot info` shows the figure and what would be done; `detect` and `sweep --dry-run`
-keep showing the planned CPUs and add a note. The reading is taken once and holds for the
-whole sweep, so work that starts later is not seen, and it is only as good as
+show the CPUs jobs would get if pinned and add a note. The reading is taken once and holds
+for the whole sweep, so work that starts later is not seen, and it is only as good as
 `/proc/stat`: inside a virtual machine such as WSL2 it shows what runs in that machine,
-not what the host is doing beside it. `--pin on` confines regardless, `--pin off` never
-does, and `COREPILOT_OTHER_LOAD=N` gives the figure instead of measuring it. The tenth is
-a judgement, not a measurement: the cost of confining on a busy machine was measured
-(see [the measurements](docs/measurements.md)), where the line falls was not.
+not what the host is doing beside it. `COREPILOT_OTHER_LOAD=N` gives the figure instead of
+measuring it. The tenth is a judgement, not a measurement: the cost of confining on a busy
+machine was measured (see [the measurements](docs/measurements.md)), where the line falls was
+not.
 
 What decides between the candidate shapes is always the measured job rate, not a model.
 The topology decides which shapes are worth measuring and how each is laid out, and an
@@ -493,6 +506,7 @@ binaries. `corepilot detect` shows the result; `--app NAMES` overrides it and
 | JVM | `JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=N` | Only when a JVM command is detected |
 | make, CMake, Cargo | `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS` | Only when detected |
 | CatBoost, DuckDB | not steerable from outside | A warning says what to pass; `COREPILOT_THREADS` and `{threads}` carry the count. Neither looks at the CPUs it is confined to: on 3 allowed CPUs of 8, DuckDB reported 8 threads and CatBoost started 8 |
+| oneTBB | the CPUs the job is confined to | It has no variable, so its jobs are pinned without measuring, unless other programs are busy or `--pin off` says not to |
 | MPI, Dask, Ray | not steered | They bring their own placement; a warning says so |
 
 Variables that only their own runtime reads are set for every job, recognised or not, so a
@@ -556,8 +570,9 @@ at its defaults.
 
 So the gain is in not letting the threads of many jobs collide. Someone who already knows
 the right shape does a little better without the search, and jobs that use one thread
-anyway gain nothing. Choosing particular cores for the jobs has not been shown to be faster
-on real cores.
+anyway gain nothing. Choosing particular cores for the jobs was slower than leaving them to
+the scheduler wherever it was measured on real cores, so CorePilot does that only when a
+sweep has measured that it helps.
 
 [docs/measurements.md](docs/measurements.md) has the rest: what each part contributes, other
 runtimes, memory limits, control groups, energy, and what was tried and left out.
@@ -573,10 +588,11 @@ PYTHON=/path/to/python scripts/e2e.sh        # end to end, on real jobs
 for its thread variables and CPU set, a restricted affinity mask, a cgroup CPU quota (in a
 systemd user scope), the JSON report, warm starts, joblib nesting, each runtime it can find
 (Polars, PyTorch, TensorFlow, R, Julia, a JVM, Go, Rust, CMake) reporting the thread count
-it was given, the energy of a sweep, that jobs are left unpinned beside busy loops on half
-the CPUs, that a shape which cannot catch up is skipped, that a sweep runs fewer jobs at
-once and pauses running ones while a stand-in for the kernel's pressure files reports
-stalls on memory, that inside a memory-limited systemd scope shapes too big to fit are
+it was given, the energy of a sweep, that jobs are pinned when that is faster and not
+when it is slower, that pinning is not tried beside busy loops on half the CPUs, that a
+shape which cannot catch up is skipped, that a sweep runs fewer jobs at once and
+pauses running ones while a stand-in for the kernel's pressure files reports stalls on memory,
+that inside a memory-limited systemd scope shapes too big to fit are
 dropped and a sweep that comes back starts no more jobs at once than fit, failures,
 timeouts, that Ctrl-C leaves no process
 behind, and what control groups add: that a sweep moves itself into a scope but never out
@@ -609,8 +625,8 @@ To run the real binary on kinds of machine this one is not, `scripts/vm_test.sh`
 three emulated ones in QEMU: two sockets of four cores with two threads a core and a NUMA
 node per socket, one such socket, and four sockets of two cores. Each is a Linux kernel
 with a small memory-only system holding `build/corepilot`, `build/burn` and a shell.
-Inside, `corepilot` plans and runs jobs in several shapes; each job reports the CPUs the
-kernel confines it to, and the script compares them with the plan. Being root in there,
+Inside, `corepilot` plans and runs jobs, pinned, in several shapes; each job reports the CPUs
+the kernel confines it to, and the script compares them with the plan. Being root in there,
 it also puts itself in a cgroup with a cpuset and a CPU quota and checks that both are
 found and kept to, which outside needs a systemd user scope. Last, it starts busy loops
 on half the CPUs and checks that a sweep started beside them is not pinned.
@@ -651,7 +667,7 @@ COREPILOT_SYSROOT=/tmp/laptop build/corepilot detect --shape 2x4 -- ./my-job
 |---|---|
 | CPU topology, SMT, caches, NUMA, affinity, cgroup v2 limits | Works; tested against synthetic sysfs trees (flat VM, hybrid with SMT, two sockets, shared-L2 modules, container quotas), against the development laptop's real layout as Windows reports it, and against the 42 real machines saved by the hwloc project, where it finds what hwloc's own tool finds in all 51 of hwloc's tests (x86 from 2 to 96 CPUs, ARM, POWER, Itanium, s390, PA-RISC; processes confined by cpusets of each kind) |
 | P-core / E-core detection | From per-type PMUs, `cpu_capacity`, or max frequency; agrees with hwloc on the saved Intel and ARM hybrids. Not visible inside a VM |
-| Topology-aware placement | Planned for the machines above, and checked by hand and in the end-to-end suite on real SMT, hybrid, multi-socket and many-node layouts. **Not shown to be faster on real cores.** The three measurements there are, on the development laptop from Windows, all had other programs running. Confined jobs got 10 to 60 percent less done a second than jobs left to the scheduler with half or more of the CPUs in use, and 3 to 18 percent less with a fifth to a third in use (see [the measurements](docs/measurements.md#placements-on-the-laptops-real-cores)); an idle machine has not been measured. The `corepilot` binary itself has placed jobs on SMT and multi-socket machines only in emulation: `scripts/vm_test.sh` boots a kernel on two sockets with SMT, one socket with SMT and four sockets, and every job there is confined by the kernel to the CPUs planned for it. That shows the placement working, not how fast it is. Following those measurements, `--pin auto` leaves jobs unpinned while other programs are using a tenth or more of the CPUs; that is checked with real busy loops in the end-to-end suite and in the emulated machines, and its effect on speed is not measured. An adaptive or grid sweep now also measures the chosen shape pinned and unpinned and keeps what is faster, so pinning no longer rests on the assumption; on this machine's virtual CPUs the two came out within 3% in three sweeps and 11% in favour of unpinned in one |
+| Topology-aware placement | Planned for the machines above, and checked by hand and in the end-to-end suite on real SMT, hybrid, multi-socket and many-node layouts. **Slower than the scheduler in every measurement on real cores**, all four on the development laptop from Windows: confined jobs got 10 to 60 percent less done a second with half or more of the CPUs in use by other programs, 3 to 18 percent less with a fifth to a third in use, and 4 to 17 percent less on a nearly idle machine (see [the measurements](docs/measurements.md#placements-on-the-laptops-real-cores)). So `--pin auto` confines jobs only where a sweep has measured twice that it is faster; that decision is checked in the end-to-end suite with jobs made to be faster, or slower, when confined. **Not measured:** the Linux scheduler on real cores, and machines with several sockets or NUMA nodes, where placement matters most. The `corepilot` binary itself has placed jobs on SMT and multi-socket machines only in emulation: `scripts/vm_test.sh` boots a kernel on two sockets with SMT, one socket with SMT and four sockets, and with `--pin on` every job there is confined by the kernel to the CPUs planned for it. That shows the placement working, not how fast it is. While other programs are using a tenth or more of the CPUs pinning is not tried at all; that is checked with real busy loops in the end-to-end suite and in the emulated machines |
 | Application detection and environment | Works; checked on the real thing for XGBoost, scikit-learn, NumPy, Polars, PyTorch, TensorFlow, R with data.table, Julia, the JVM, Go, Rust with Rayon, LightGBM, Numba, CMake, make and plain Python: each job reported the thread count it was given, or kept that many cores busy; and for CatBoost and DuckDB, which read no variable, with a script that passes on `COREPILOT_THREADS`. **Not run:** MPI, and a Cargo build obeying `CARGO_BUILD_JOBS` (the variable is set; its effect was not observed) |
 | Time, CPU time, memory, context switches, page faults | Works everywhere (wait4 rusage) |
 | Hardware counters (cycles, instructions, cache and branch misses) | Implemented, including one event per PMU on hybrid CPUs. **Cannot be run under WSL2:** the hypervisor hides the counters (the CPU itself reports none through CPUID), and nothing inside the VM changes that. Checked by the end-to-end tests on a virtual machine of GitHub's with an Intel Xeon that shows its counters (others of theirs do not): twice the work takes twice the instructions, and two threads sharing it are both counted. **Not tested:** hybrid CPUs. The software events, which use the same machinery, are tested |
@@ -683,9 +699,8 @@ WSL2 is a virtual machine, and it hides what this project is most interested in:
   charger is unplugged (see [Energy](#energy)).
 - All CPUs look identical, with a made-up cache layout: performance and efficiency cores
   cannot be told apart, and virtual CPUs are not fixed to physical cores, so which CPU a
-  job is confined to means little. Confinement still tells each runtime how many CPUs it
-  has. `COREPILOT_SYSROOT` (see [Testing](#testing)) shows what would be planned on the
-  real processor.
+  job is confined to means little. `COREPILOT_SYSROOT` (see [Testing](#testing)) shows what
+  would be planned on the real processor.
 
 Timing-based optimization works there, but measurements are noisier than on bare metal.
 For hardware counters, CPU-only energy and real placement, boot Linux natively.

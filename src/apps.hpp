@@ -64,6 +64,11 @@ struct EnvVar {
   bool soft = false;  // a policy default; a value the user already set is kept
 };
 
+// Whether the CPUs a job may run on are the only thing that tells it how many threads to
+// start. Such jobs are confined even where nothing was measured: left free, each of them
+// would start a thread for every CPU of the machine.
+bool needs_confining(const AppReport& apps);
+
 // True when idle OpenMP and OpenBLAS threads should sleep instead of spinning: whenever a
 // spinning thread could be holding a CPU that another thread needs.
 bool wants_passive_waiting(const EnvContext& ctx);

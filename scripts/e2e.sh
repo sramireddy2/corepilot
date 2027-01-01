@@ -21,7 +21,7 @@ BURN=${BUILD:-build}/burn
 PY=${PYTHON:-python3}
 export PYTHON=$PY BURN
 export COREPILOT_HOME=$(mktemp -d)
-# With --pin auto, corepilot leaves jobs unpinned while other programs keep the CPUs busy.
+# With --pin auto, corepilot does not try pinning while other programs keep the CPUs busy.
 # The checks below are about what it does on a quiet machine, whatever else is running
 # here, so it is told that nothing is; the section on a busy machine says otherwise.
 export COREPILOT_OTHER_LOAD=0
@@ -115,8 +115,16 @@ see() {  # see WORKERS THREADS PIN -> the distinct lines the jobs printed
 virt=$($B info | grep -c 'running under a hypervisor')
 wait_bare=default; [ "$virt" -gt 0 ] && wait_bare=passive
 if [ "$ncpu" -ge 4 ]; then
-  is "2 jobs x 2 threads: 2 threads, confined to 2 CPUs" "$(see 2 2 auto)" "2 $wait_bare 2 2;"
+  is "2 jobs x 2 threads, pinned: 2 threads, confined to 2 CPUs" "$(see 2 2 on)" "2 $wait_bare 2 2;"
   is "pin off: same threads, all CPUs, passive waiting" "$(see 2 2 off)" "2 passive $ncpu 2;"
+  is "a fixed sweep measures nothing, so auto does not pin" "$(see 2 2 auto)" "2 passive $ncpu 2;"
+  rm -rf "$W/logs"
+  out=$($B sweep --jobs "$W/see.json" --app tbb --mode fixed --workers 2 --threads 2 --no-learn --log-dir "$W/logs" 2>&1)
+  is "but it does pin jobs that go by their CPUs alone (oneTBB)" "$(cat "$W"/logs/job-*.log | sort -u)" "2 $wait_bare 2 2"
+  has "and says why" "$out" '^pinning: these jobs start a thread for every CPU they may use'
+  rm -rf "$W/logs"
+  $B sweep --jobs "$W/see.json" --app tbb --mode fixed --workers 2 --threads 2 --pin off --no-learn --log-dir "$W/logs" >/dev/null 2>&1
+  is "unless told not to" "$(cat "$W"/logs/job-*.log | sort -u)" "2 passive $ncpu 2"
 fi
 is "oversubscribed: left unpinned, passive waiting" "$(see $ncpu $ncpu auto)" "$ncpu passive $ncpu $ncpu;"
 cat > "$W/keep.json" <<'EOF'
@@ -125,19 +133,23 @@ EOF
 rm -rf "$W/logs"; $B sweep --jobs "$W/keep.json" --mode fixed --workers 2 --threads 64 --no-learn --log-dir "$W/logs" >/dev/null 2>&1
 is "a waiting policy from the job file is kept" "$(cat "$W"/logs/job-*.log | sort -u)" "active"
 out=$($B run --threads 2 --no-learn --no-perf -- sh -c 'echo "saw $OMP_NUM_THREADS $(env -u OMP_NUM_THREADS nproc)"' 2>&1)
-has "run sets the thread count and confines the command" "$out" 'saw 2 2'
-has "run reports the placement" "$out" 'placement +CPUs'
+has "run sets the thread count and leaves the command on every CPU" "$out" "saw 2 $ncpu\$"
+has "run says so" "$out" 'placement +not pinned: the kernel places the threads'
+out=$($B run --threads 2 --pin on --no-learn --no-perf -- sh -c 'echo "saw $OMP_NUM_THREADS $(env -u OMP_NUM_THREADS nproc)"' 2>&1)
+has "run --pin on confines it" "$out" 'saw 2 2$'
+has "and reports the CPUs" "$out" 'placement +CPUs'
 
 echo "== sweeps"
-out=$($B sweep --jobs examples/omp_sweep.json --no-learn --log-dir none --report "$W/report.json" 2>&1); code=$?
+# At most four at once, so that 48 jobs are enough for a pinning check.
+out=$($B sweep --jobs examples/omp_sweep.json --max-workers 4 --no-learn --log-dir none --report "$W/report.json" 2>&1); code=$?
 is "adaptive sweep on the OpenMP workload exits 0" $code 0
 has "it finishes every job" "$out" 'finished 48 of 48 jobs .*48 ok, 0 failed'
 has "it reports the placement of the chosen shape" "$out" '^placement: '
-has "it measures the chosen shape unpinned and pinned" "$out" '^pinning check at [0-9]+x[0-9]+: [0-9.]+ jobs/min pinned, [0-9.]+ unpinned: (jobs stay pinned|the rest are not pinned)$'
-if printf '%s\n' "$out" | grep -q 'the rest are not pinned$'; then
-  has "and when unpinned won, the rest ran unpinned" "$out" '^placement: not pinned'
+has "it measures the chosen shape unpinned and pinned" "$out" '^pinning check at [0-9]+x[0-9]+: [0-9.]+ jobs/min pinned, [0-9.]+ unpinned: (the rest are pinned|jobs stay unpinned( \(pinned was faster once, but not twice\))?)$'
+if printf '%s\n' "$out" | grep -q ': jobs stay unpinned'; then
+  has "and when pinned did not win, the rest ran unpinned" "$out" '^placement: not pinned'
 else
-  hasnt "and when pinned held, the rest ran pinned" "$out" '^placement: not pinned'
+  hasnt "and when pinned won, the rest ran pinned" "$out" '^placement: not pinned'
 fi
 if python3 -c "
 import json, sys
@@ -157,6 +169,31 @@ out=$($B sweep --jobs examples/omp_sweep.json --no-learn --log-dir none --pin of
 hasnt "nor is --pin off" "$out" 'pinning check'
 out=$($B sweep --jobs examples/omp_sweep.json --no-learn --log-dir none --mode fixed --workers 4 --threads 2 2>&1)
 hasnt "a fixed sweep measures nothing" "$out" 'pinning check'
+# Jobs whose speed depends on whether they are pinned, so that the right answer is known:
+# each takes one time when it may use every CPU and another when it may not.
+if [ "$ncpu" -ge 4 ]; then
+  steered() {  # steered FREE PINNED: a sweep of jobs that take FREE seconds unpinned and PINNED seconds pinned
+    printf '{"jobs": [{"cmd": "if [ $(env -u OMP_NUM_THREADS nproc) = %s ]; then echo free; sleep %s; else echo held; sleep %s; fi", "repeat": 48}]}\n' "$ncpu" "$1" "$2" > "$W/steered.json"
+    rm -rf "$W/logs"
+    $B sweep --jobs "$W/steered.json" --max-workers 4 --no-learn --log-dir "$W/logs" --report "$W/steered-report.json" 2>&1
+  }
+  ran_last() {  # how the jobs after the check ran: their phase is "run"
+    python3 -c "
+import json
+r = json.load(open('$W/steered-report.json'))
+last = [j['index'] for j in r['jobs'] if j['phase'] == 'run']
+assert len(last) >= 8, len(last)
+print(*sorted({open('$W/logs/job-%04d.log' % i).read().strip() for i in last}), r['selected']['pinned'], r['pin_check']['kept'])"
+  }
+  out=$(steered 0.3 0.1)
+  has "jobs that are faster pinned: the check finds it" "$out" '^pinning check at .*: the rest are pinned$'
+  is "and the rest run pinned" "$(ran_last)" "held True pinned"
+  out=$(steered 0.1 0.2)
+  has "jobs that are slower pinned: the check finds that too" "$out" '^pinning check at .*: jobs stay unpinned$'
+  is "and the rest run unpinned" "$(ran_last)" "free False unpinned"
+else
+  skipped "what the pinning check decides" "fewer than 4 CPUs"
+fi
 out=$($B sweep --jobs examples/python_sweep.json --no-learn --log-dir none 2>&1); code=$?
 is "plain-Python sweep exits 0" $code 0
 hasnt "plain Python is never given more than one thread" "$out" '(explore|run) +.*[0-9]+x([2-9]|[1-9][0-9]) '
@@ -183,7 +220,7 @@ print("workers x threads:", joblib.effective_n_jobs(-1), "x", max(threads))
 EOF
   printf '{"jobs": [{"cmd": "%s %s", "repeat": 2}]}\n' "$PY" "$W/nested.py" > "$W/nested.json"
   if [ "$ncpu" -ge 8 ]; then
-    for pin in auto off; do
+    for pin in on off; do
       rm -rf "$W/logs"
       $B sweep --jobs "$W/nested.json" --mode fixed --workers 2 --threads 4 --pin $pin --no-learn --log-dir "$W/logs" >/dev/null 2>&1
       is "joblib inside a 4-thread job (pin $pin): 4 workers x 1 thread" "$(cat "$W"/logs/job-*.log | sort -u)" "workers x threads: 4 x 1"
@@ -240,7 +277,7 @@ else
     job_file torch "$PY examples/python/torch_train.py --steps 2"
     has "PyTorch is recognised" "$($B detect --jobs "$W/torch.json" 2>&1)" 'imports torch'
     both "PyTorch sizes its intra-op pool from OMP_NUM_THREADS" "$(reported torch off)" "threads=$T "
-    both "a confined PyTorch job also sizes its inter-op pool to its CPUs" "$(reported torch auto)" "interop=$T "
+    both "a confined PyTorch job also sizes its inter-op pool to its CPUs" "$(reported torch on)" "interop=$T "
   else skipped "PyTorch" "not importable by $PY"; fi
   PYTF=${PYTHON_TF:-$PY}
   if can_import "$PYTF" tensorflow; then
@@ -503,28 +540,38 @@ if [ "$ncpu" -ge 4 ]; then
     COREPILOT_OTHER_LOAD=$1 $B sweep --jobs "$W/where.json" --mode fixed --workers 2 --threads 1 --no-learn \
       --log-dir "$W/logs" "${@:2}" 2>&1
   }
-  out=$(where $half)
+  # Enough quick jobs for a pinning check.
+  printf '{"jobs": [{"cmd": "grep Cpus_allowed_list /proc/self/status | cut -f2; sleep 0.1", "repeat": 48}]}\n' > "$W/many.json"
+  many() {  # many LOAD: an adaptive sweep of them, told the same
+    rm -rf "$W/logs"
+    COREPILOT_OTHER_LOAD=$1 $B sweep --jobs "$W/many.json" --max-workers 4 --no-learn --log-dir "$W/logs" 2>&1
+  }
+  out=$(many $half)
   has "with half the CPUs in use by others, auto does not pin" "$out" "^not pinning: other programs are using about $half\.0 of $ncpu CPUs"
+  hasnt "nor try it" "$out" 'pinning check'
   is "and the jobs may run on any CPU" "$(sort -u "$W"/logs/job-*.log)" "$everywhere"
   out=$(where $half --pin on)
   hasnt "--pin on pins anyway" "$out" 'not pinning'
   is "each job to a CPU of its own" "$(sort -u "$W"/logs/job-*.log | wc -l)" 2
-  out=$(where 0.3)
+  out=$(many 0.3)
   hasnt "a little background use does not stop pinning" "$out" 'not pinning'
-  is "the jobs are pinned" "$(sort -u "$W"/logs/job-*.log | wc -l)" 2
+  has "from being tried" "$out" '^pinning check at '
+  out=$(where $half --app tbb)
+  has "jobs that go by their CPUs alone are left unpinned there too" "$out" '^not pinning: other programs are using about'
+  is "and may run on any CPU" "$(sort -u "$W"/logs/job-*.log)" "$everywhere"
   out=$(COREPILOT_OTHER_LOAD=$half $B sweep --jobs "$W/where.json" --dry-run 2>&1)
   has "a dry run says so without changing the plan" "$out" '^note: other programs are using about .* would not pin its jobs'
-  out=$(COREPILOT_OTHER_LOAD=$half $B run --threads 2 --no-learn -- grep Cpus_allowed_list /proc/self/status 2>&1)
-  has "run leaves the command unpinned too" "$out" 'not pinned: other programs are using about'
+  out=$(COREPILOT_OTHER_LOAD=$half $B run --threads 2 --app tbb --no-learn -- grep Cpus_allowed_list /proc/self/status 2>&1)
+  has "run leaves such a command unpinned too" "$out" 'not pinned: other programs are using about'
   has "and it may run on any CPU" "$out" "Cpus_allowed_list:[[:space:]]+$everywhere\$"
   # Measured, not told: busy loops on half the CPUs.
   OMP_NUM_THREADS=$half $BURN --mode cpu --work 100000000 >/dev/null 2>&1 &
   busy=$!
   sleep 1
   out=$(env -u COREPILOT_OTHER_LOAD $B info 2>&1)
-  swept=$(rm -rf "$W/logs"; env -u COREPILOT_OTHER_LOAD $B sweep --jobs "$W/where.json" --mode fixed --workers 2 --threads 1 --no-learn --log-dir "$W/logs" 2>&1)
+  swept=$(rm -rf "$W/logs"; env -u COREPILOT_OTHER_LOAD $B sweep --jobs "$W/where.json" --max-workers 2 --no-learn --log-dir "$W/logs" 2>&1)
   kill $busy 2>/dev/null; wait $busy 2>/dev/null
-  has "info measures what other programs are using" "$out" '^Load +other programs are using about [0-9.]+ of [0-9]+ CPUs: with --pin auto, jobs are left unpinned'
+  has "info measures what other programs are using" "$out" '^Load +other programs are using about [0-9.]+ of [0-9]+ CPUs: with --pin auto, jobs are not tried pinned'
   used=$(printf '%s\n' "$out" | sed -n 's/^Load  *other programs are using about \([0-9]*\)\..*/\1/p')
   if [ "${used:-0}" -ge $((half - 1)) ]; then ok "and finds the $half busy loops (about $used CPUs in use)"
   else bad "and finds the $half busy loops" "$(printf '%s\n' "$out" | grep '^Load')"; fi

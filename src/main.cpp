@@ -68,9 +68,10 @@ run options:
                           auto  tries each candidate count across runs, then keeps the fastest
                           keep  leaves the command's threading alone
   --cpus LIST             pin the command to these CPUs, e.g. 0-3
-  --pin auto|on|off       confine the command to the best CPUs for its thread count,
-                          performance cores first (default: auto, which leaves it
-                          unconfined while other programs are keeping the CPUs busy)
+  --pin auto|on|off       on confines the command to the best CPUs for its thread count,
+                          performance cores first; auto (default) and off leave it to
+                          the kernel, except that auto confines a program whose thread
+                          count cannot be set in any other way (oneTBB)
   --app auto|none|NAMES   what the command is (default: auto-detect); see `corepilot detect`
   --name NAME             name this workload in the profile store
   --explore               measure the least-tried thread count again
@@ -107,12 +108,13 @@ sweep options:
                           0 never abandons)
   --explore               ignore stored results and explore from scratch
   --pin auto|on|off       confine each job to its own CPUs, chosen from the topology
-                          auto  whenever every thread can have a CPU and other programs
-                                are leaving the CPUs alone; an adaptive or grid sweep
-                                with enough jobs also measures the chosen shape
-                                unpinned and keeps what is faster (default)
-                          on    also when oversubscribed, or the machine is busy
-                          off   leave placement to the kernel
+                          auto  only if that was measured to be faster: an adaptive or
+                                grid sweep with enough jobs tries the chosen shape both
+                                ways, unless other programs are keeping the CPUs busy
+                                (default). Programs whose thread count cannot be set in
+                                any other way (oneTBB) are confined without measuring
+                          on    always
+                          off   never; leave placement to the kernel
   --app auto|none|NAMES   what the jobs are (default: auto-detect), e.g. xgboost,sklearn
   --timeout SECONDS       kill any job that runs longer than this
   --log-dir DIR|none      where job output goes (default: corepilot-logs)
@@ -235,8 +237,8 @@ std::string workload_text(const AppReport& apps, bool verbose) {
     out += "  the jobs cannot use a second thread, so only the number of concurrent jobs is varied\n";
   }
   if (apps.nested_pools) {
-    out += "  the jobs start joblib workers: a confined job lets joblib divide its CPUs among them; an\n"
-           "  unconfined job gets one native thread per worker, since joblib cannot see its share\n";
+    out += "  the jobs start joblib workers: a pinned job lets joblib divide its CPUs among them; an\n"
+           "  unpinned job gets one native thread per worker, since joblib cannot see its share\n";
   }
   for (const auto& w : apps.warnings) out += "  warning: " + w + "\n";
   return out;
@@ -281,7 +283,7 @@ Topology load_topology(bool will_run_jobs) {
 }
 
 // What other programs are using of the CPUs jobs could be placed on, measured now, and
-// whether that is enough for --pin auto to leave jobs unconfined (see load.hpp). Nothing
+// whether that is enough for --pin auto not to try confining jobs (see load.hpp). Nothing
 // for a machine described by COREPILOT_SYSROOT, whose load is not this machine's.
 struct OtherLoad {
   double in_use = 0;
@@ -384,8 +386,8 @@ int cmd_info(Args& args) {
 
     if (const auto load = other_load(topo)) {
       std::cout << std::format("{:<10} {}: with --pin auto, jobs are {}\n", "Load", load->text(),
-                               load->busy ? "left unpinned so the kernel can move them out of the way"
-                                          : "pinned to the CPUs chosen for them");
+                               load->busy ? "not tried pinned, so that the kernel can move them out of the way"
+                                          : "also tried pinned, which is kept if it is faster");
     }
     if (this_machine) {
       const auto cpu = read_pressure("cpu"), memory = read_pressure("memory"), io = read_pressure("io");
@@ -593,10 +595,14 @@ int cmd_run(Args& args) {
     spec.cpus = parse_cpu_list(cpus_opt);
     placed = "CPUs " + format_cpu_list(spec.cpus) + " (as requested)";
   } else if (threads > 0) {
-    // Give the command the best CPUs for its thread count: performance cores first, one
-    // thread per physical core, all under one cache where possible. Unless other programs
-    // are busy on the machine: then the kernel places it better than a fixed choice can.
-    const auto load = pin == PinMode::Auto ? other_load(topo) : std::nullopt;
+    // With --pin on, the best CPUs for its thread count: performance cores first, one thread
+    // per physical core, all under one cache where possible. Otherwise the kernel places it,
+    // which was faster wherever it was measured on real cores. A command that goes by the
+    // CPUs it may use and by nothing else is the exception, unless other programs are busy
+    // on them.
+    const bool only_way = pin == PinMode::Auto && needs_confining(apps);
+    if (only_way) pin = PinMode::On;
+    const auto load = only_way ? other_load(topo) : std::nullopt;
     if (load && load->busy) {
       placed = "not pinned: " + load->text() + ", and a pinned command cannot move out of their way (--pin on pins it anyway)";
     } else {
@@ -755,7 +761,7 @@ using ShapeEnergy = std::map<ExecConfig, std::pair<double, size_t>>;
 struct PinCheck {
   size_t jobs_each = 0;
   double pinned_rate = 0, unpinned_rate = 0;  // jobs per second
-  bool pinned_kept = true;
+  bool pinned_kept = false;
 };
 
 struct EnergySummary {
@@ -931,7 +937,9 @@ int cmd_sweep(Args& args) {
     std::cout << std::format("memory limit: a job that needs more than {} is stopped and counts as failed "
                              "(--job-memory)\n", human_bytes(o.job_memory_kb * 1024));
   }
-  if (o.pin == PinMode::Auto) {
+  // Jobs are left to the kernel until confining them was measured to be faster, which a fixed
+  // sweep never does. Only jobs that go by the CPUs they may use are confined from the start.
+  if (const bool only_way = needs_confining(apps); o.pin == PinMode::Auto && (only_way || o.mode != "fixed")) {
     // Measured once, before any job starts; it holds for the whole sweep.
     if (const auto load = other_load(topo); load && load->busy) {
       if (o.dry_run) {
@@ -943,11 +951,19 @@ int cmd_sweep(Args& args) {
                   << ", and pinned jobs cannot move out of their way (--pin on pins them anyway)\n";
       }
     }
+    if (only_way && o.pin == PinMode::Auto) {
+      o.pin = PinMode::On;
+      std::cout << "pinning: these jobs start a thread for every CPU they may use, and nothing else can tell them "
+                   "how many to start (--pin off leaves them alone)\n";
+    }
   }
   if (o.dry_run) {
-    std::cout << "placement of each shape:\n";
+    const bool tried = o.pin == PinMode::Auto && o.mode != "fixed";
+    std::cout << (tried ? "placement of each shape when pinned (tried at the chosen one, and kept if it is faster):\n"
+                        : "placement of each shape:\n");
     for (const auto& arm : search.arms()) {
-      std::cout << std::format("  {:>6}  {}\n", arm.cfg.str(), placement_text(resolve_placement(topo, arm.cfg, o.pin)));
+      const Placement p = resolve_placement(topo, arm.cfg, tried ? PinMode::On : o.pin);
+      std::cout << std::format("  {:>6}  {}\n", arm.cfg.str(), placement_text(p));
     }
     const ExecConfig example = search.arms().front().cfg;
     const Placement p = resolve_placement(topo, example, o.pin);
@@ -1112,49 +1128,68 @@ int cmd_sweep(Args& args) {
 
   // Whether confining jobs to chosen CPUs pays is measured too, at the chosen shape: some
   // jobs left to the kernel, then as many confined, one batch straight after the other so
-  // that both run on a machine in the same state. Jobs stay confined unless leaving them
-  // free was clearly faster. Fixed mode measures nothing, and --pin on or off, or a busy
+  // that both run on a machine in the same state. They are confined from then on only if
+  // that was clearly faster. Fixed mode measures nothing, and --pin on or off, or a busy
   // machine, has settled the matter already.
+  //
+  // Two batches of the same jobs easily differ by a tenth by chance, so confining has to win
+  // twice, the second time with the order turned round. Losing once settles it.
   std::optional<PinCheck> pin_check;
   const auto check_pinning = [&] {
-    if (o.pin == PinMode::Auto && o.mode != "fixed" && !aborted && !exec.interrupted() &&
-        resolve_placement(topo, selected, PinMode::Auto).confined()) {
-      if (const size_t each = pin_check_jobs(pending.size(), selected.workers); each > 0) {
-        WaveOptions wave;
-        if (o.patience > 0 && best_rate > 0) {
-          wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(each) / best_rate);
-        }
-        exec.set_pin(PinMode::Off);
-        const WaveStats loose = run(selected, each, "unpinned", wave);
-        exec.set_pin(PinMode::Auto);
-        // (A wave held up by memory pressure says nothing about pinning.)
-        const auto clean = [&](const WaveStats& s) {
-          return !s.abandoned && s.failed == 0 && s.succeeded == each && s.fewest_at_once == 0 &&
-                 s.paused_for_use == 0 && !aborted &&
-                 !exec.interrupted();
-        };
-        if (clean(loose)) {
-          const WaveStats held = run(selected, each, "pinned", wave);
-          if (clean(held)) {
-            PinCheck check;
-            check.jobs_each = each;
-            check.pinned_rate = held.throughput();
-            check.unpinned_rate = loose.throughput();
-            check.pinned_kept = !unpinned_is_faster(check.pinned_rate, check.unpinned_rate);
-            pin_check = check;
-            if (!check.pinned_kept) {
-              o.pin = PinMode::Off;
-              exec.set_pin(PinMode::Off);
-            }
-            std::cout << std::format("pinning check at {}: {:.1f} jobs/min pinned, {:.1f} unpinned: {}\n", selected.str(),
-                                     check.pinned_rate * 60.0, check.unpinned_rate * 60.0,
-                                     check.pinned_kept ? "jobs stay pinned" : "the rest are not pinned");
-          }
-        }
+    if (o.pin != PinMode::Auto || o.mode == "fixed" || resolve_placement(topo, selected, PinMode::On).oversubscribed) return;
+    const size_t each = pin_check_jobs(pending.size(), selected.workers);
+    if (each == 0) return;
+    // (A wave held up by memory pressure says nothing about pinning.)
+    const auto measure = [&](PinMode pin) -> std::optional<WaveStats> {
+      if (aborted || exec.interrupted()) return std::nullopt;
+      WaveOptions wave;
+      if (o.patience > 0 && best_rate > 0) {
+        wave.give_up_after_s = std::max(1.0, o.patience * static_cast<double>(each) / best_rate);
       }
+      exec.set_pin(pin);
+      const WaveStats s = run(selected, each, pin == PinMode::On ? "pinned" : "unpinned", wave);
+      exec.set_pin(PinMode::Auto);
+      if (s.abandoned || s.failed > 0 || s.succeeded != each || s.fewest_at_once != 0 || s.paused_for_use != 0) return std::nullopt;
+      return s;
+    };
+    int won = 0;
+    PinCheck check;
+    double pinned_s = 0, unpinned_s = 0;
+    for (const bool pinned_first : {false, true}) {
+      const auto first = measure(pinned_first ? PinMode::On : PinMode::Auto);
+      if (!first) break;
+      const auto second = measure(pinned_first ? PinMode::Auto : PinMode::On);
+      if (!second) break;
+      const WaveStats& held = pinned_first ? *first : *second;
+      const WaveStats& loose = pinned_first ? *second : *first;
+      check.jobs_each += each;
+      pinned_s += held.wall_s;
+      unpinned_s += loose.wall_s;
+      if (!pinned_is_faster(held.throughput(), loose.throughput())) break;
+      ++won;
     }
+    if (check.jobs_each == 0 || pinned_s <= 0 || unpinned_s <= 0) return;
+    check.pinned_rate = static_cast<double>(check.jobs_each) / pinned_s;
+    check.unpinned_rate = static_cast<double>(check.jobs_each) / unpinned_s;
+    check.pinned_kept = won == 2;
+    pin_check = check;
+    if (check.pinned_kept) {
+      o.pin = PinMode::On;
+      exec.set_pin(PinMode::On);
+    }
+    std::cout << std::format("pinning check at {}: {:.1f} jobs/min pinned, {:.1f} unpinned: {}\n", selected.str(),
+                             check.pinned_rate * 60.0, check.unpinned_rate * 60.0,
+                             won == 2   ? "the rest are pinned"
+                             : won == 1 ? "jobs stay unpinned (pinned was faster once, but not twice)"
+                                        : "jobs stay unpinned");
   };
   check_pinning();
+  // What was found about pinning holds for the shape it was measured at.
+  const auto forget_pinning = [&] {
+    pin_check.reset();
+    o.pin = PinMode::Auto;
+    exec.set_pin(PinMode::Auto);
+  };
 
   WaveStats exploit;
   int switches = 0;
@@ -1162,16 +1197,10 @@ int cmd_sweep(Args& args) {
   const int max_switches = 2 * static_cast<int>(search.arms().size());
   while (!aborted && !exec.interrupted() && !pending.empty()) {
     if (bring_back()) {
-      // Compare again, now that more shapes can be. What was found about pinning holds for
-      // the shape it was measured at.
+      // Compare again, now that more shapes can be.
       explore();
-      const ExecConfig next = search.best();
-      if (next != selected && pin_check) {
-        pin_check.reset();
-        o.pin = PinMode::Auto;
-        exec.set_pin(PinMode::Auto);
-      }
-      if (next != selected) {
+      if (const ExecConfig next = search.best(); next != selected) {
+        if (pin_check) forget_pinning();
         selected = next;
         check_pinning();
       }
@@ -1201,6 +1230,7 @@ int cmd_sweep(Args& args) {
     // The dip did not last: over the whole wave this shape still leads. Ask for twice
     // the evidence before interrupting it again.
     if (next == selected) evidence_waves *= 2;
+    else if (pin_check && pin_check->pinned_kept) forget_pinning();
     selected = next;
     ++switches;
   }
@@ -1363,7 +1393,8 @@ int cmd_detect(Args& args) {
   }
   std::cout << "shapes a sweep would compare: " << config_list(candidates) << "\n";
 
-  const Placement p = resolve_placement(topo, shape, pin);
+  const bool only_way = pin == PinMode::Auto && needs_confining(apps);
+  const Placement p = resolve_placement(topo, shape, only_way ? PinMode::On : pin);
   EnvContext ctx;
   ctx.cfg = shape;
   ctx.confined = p.confined();
@@ -1373,11 +1404,18 @@ int cmd_detect(Args& args) {
   std::cout << std::format("at {} ({} job{} at once, {} thread{} each):\n", shape.str(), shape.workers,
                            shape.workers == 1 ? "" : "s", shape.threads, shape.threads == 1 ? "" : "s");
   std::cout << "  placement: " << placement_text(p) << "\n";
-  for (size_t w = 0; w < p.cpus.size() && w < 8; ++w) {
-    std::cout << std::format("    job slot {}: CPUs {}\n", w, format_cpu_list(p.cpus[w]));
+  // Left to the kernel for now, but a sweep may find that confining the jobs is faster.
+  const bool tried = pin == PinMode::Auto && !p.confined() && !p.oversubscribed;
+  const Placement planned = tried ? resolve_placement(topo, shape, PinMode::On) : p;
+  if (tried) {
+    std::cout << "  placement when pinned (a sweep with enough jobs tries it; --pin on always does it): "
+              << planned.summary << "\n";
   }
-  if (p.cpus.size() > 8) std::cout << std::format("    ... and {} more\n", p.cpus.size() - 8);
-  if (pin == PinMode::Auto && p.confined()) {
+  for (size_t w = 0; w < planned.cpus.size() && w < 8; ++w) {
+    std::cout << std::format("    job slot {}: CPUs {}\n", w, format_cpu_list(planned.cpus[w]));
+  }
+  if (planned.cpus.size() > 8) std::cout << std::format("    ... and {} more\n", planned.cpus.size() - 8);
+  if (pin == PinMode::Auto && planned.confined()) {
     if (const auto load = other_load(topo); load && load->busy) {
       std::cout << "    note: " << load->text()
                 << " right now; jobs started now would not be pinned (--pin on pins them anyway)\n";

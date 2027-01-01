@@ -54,10 +54,10 @@ Single effects, each measured on its own:
 | joblib inside a job given 4 threads | 4 workers x 4 threads when the thread variables are exported | 4 workers x 1 thread |
 | Confining jobs to CPUs, 16 interleaved pairs (XGBoost and NumPy, two shapes each) | 7.7 to 40.7 s unpinned | 7.8 to 38.1 s pinned: no measurable difference on this VM |
 
-The last row is why `--pin auto` confines jobs even under a hypervisor: it costs nothing
-measurable here, and it is what lets joblib and affinity-aware runtimes see their share.
-Whether it helps on bare metal, where it should (stable placement, cache and NUMA
-locality), has not been measured.
+The last row was once the reason to confine jobs by default: it cost nothing measurable on
+this VM. On the laptop's real cores it did cost something, and jobs are now confined only
+where a sweep has measured that it helps (see
+[Placements on the laptop's real cores](#placements-on-the-laptops-real-cores)).
 
 ## More runtimes
 
@@ -230,9 +230,9 @@ WSL2 cannot place a job on a real core, so
 `tools/windows_placement_compare.ps1` does it from Windows: it runs batches of equal
 jobs with each job's threads confined to the CPUs CorePilot plans for this processor,
 then the same batch left to the Windows scheduler, then on a deliberately poor choice of
-CPUs. It has been done three times, never on an idle machine. The first two runs went twice
-through the batches. First on battery at 19% with Windows' energy saver on and other programs
-using about half the CPUs. Seconds for the batch, both passes:
+CPUs. It has been done four times, the last on a nearly idle machine. The first two runs went
+twice through the batches. First on battery at 19% with Windows' energy saver on and other
+programs using about half the CPUs. Seconds for the batch, both passes:
 
 | Batch | CorePilot's CPUs | Left to Windows | Poor choice |
 |---|---|---|---|
@@ -282,15 +282,35 @@ the same round:
 One CPU's worth of other work was enough. The compute jobs whose CPUs included CPU 1 took 15 to
 35 percent longer than unpinned ones, and the batch waits for them. Pinned jobs clear of both
 CPUs took between 8% less and 5% more time than unpinned ones, which had to share all the CPUs
-with that program. So there is no sign of a large gain waiting on an idle machine, but that is a
-hint and not a measurement: the placements are planned for an idle machine, and that run is
-still to be done.
+with that program.
 
-What the three runs do show is that beside other work confinement is a cost, already with one
-CPU's worth of it: use `--pin off` there. Since the first two, `--pin auto` checks what
-else is running and does that by itself (see
-[How the hardware is used](../README.md#how-the-hardware-is-used)). Note that under WSL2 it
-cannot see Windows programs such as the ones in these runs, only what runs inside WSL.
+The fourth run is the one the placements are planned for: that program gone, file syncing
+off, plugged in, and the CPUs 11 to 14 percent busy when it started. Before each of its twelve
+rounds they were 12 to 28 percent busy, with no program that stood out. Medians again:
+
+| Batch | CorePilot's CPUs | Left to Windows | Poor choice | Pinned against unpinned |
+|---|---|---|---|---|
+| 16 jobs, 4 at once, 1 thread | 0.96 | 0.90 | 0.84 (efficiency cores) | 8% longer, in 9 of 12 rounds |
+| 8 jobs, 2 at once, 4 threads | 1.14 | 0.98 | 1.10 (each job on both kinds) | 21% longer, 11 of 12 |
+| 12 jobs, 4 at once, 2 threads | 0.90 | 0.76 | 0.85 (each job on both kinds) | 20% longer, 12 of 12 |
+| 16 jobs, 8 at once, 1 thread | 0.56 | 0.48 | | 18% longer, 11 of 12 |
+| 12 memory-bound jobs, 4 at once | 1.08 | 1.02 | 1.15 (efficiency cores) | 4% longer, 7 of 12: could be chance |
+
+What was left of other work does not explain it: in the quieter half of the rounds pinned jobs
+still took 3 to 20 percent longer. Nor was CorePilot's choice of CPUs the best there is. Four
+single-threaded jobs were 9% faster on the efficiency cores than left to Windows, and 8%
+slower on the performance cores that CorePilot picks for them.
+
+So on this laptop confinement is a cost, busy or idle. These are synthetic jobs under the
+Windows scheduler; the Linux one on real cores, and machines with several sockets or NUMA
+nodes, have not been measured. Since this run `--pin auto` leaves jobs to the kernel unless a
+sweep measures that confining them is faster (see
+[How the hardware is used](../README.md#how-the-hardware-is-used)).
+
+One comparison is not enough for that. Under WSL2, where a virtual CPU is not tied to a core
+and pinning should make no difference, the two batches of the check differed by up to 15%
+either way. Asked once, pinned jobs were more than 5% faster in 6 of 18 sweeps; asked in 30
+more, in 12. Done again the other way round, none of those 12 held, so the check asks twice.
 
 ## Skipping shapes that cannot catch up
 

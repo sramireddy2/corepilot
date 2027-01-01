@@ -95,9 +95,9 @@ Executor::~Executor() {
 
 Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin) {
   Placement p = plan_placement(topo, cfg);
-  if (pin == PinMode::Off) {
+  if (pin != PinMode::On) {
     p.cpus.clear();
-  } else if (p.oversubscribed && pin == PinMode::On) {
+  } else if (p.oversubscribed) {
     // Asked to pin although the threads do not fit: give each job a block of CPUs,
     // wrapping around, so the overload is at least spread evenly.
     const std::vector<int> usable = topo.usable_cpus();
@@ -111,8 +111,6 @@ Placement resolve_placement(const Topology& topo, ExecConfig cfg, PinMode pin) {
       set.erase(std::unique(set.begin(), set.end()), set.end());
     }
   }
-  // Auto: confine whenever the shape fits; an oversubscribed shape is left to the kernel,
-  // which can balance the overload only if the threads are free to move.
   return p;
 }
 

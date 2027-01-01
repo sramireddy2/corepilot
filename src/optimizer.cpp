@@ -335,13 +335,13 @@ int SuccessiveHalving::fewest_set_aside() const {
 
 size_t pin_check_jobs(size_t jobs_left, int workers) {
   const size_t wave = static_cast<size_t>(std::max(workers, 1));
-  if (jobs_left >= 6 * wave) return 2 * wave;
-  if (jobs_left >= 3 * wave) return wave;
+  if (jobs_left >= 12 * wave) return 2 * wave;
+  if (jobs_left >= 6 * wave) return wave;
   return 0;
 }
 
-bool unpinned_is_faster(double pinned_jobs_per_s, double unpinned_jobs_per_s) {
-  return unpinned_jobs_per_s > 0 && unpinned_jobs_per_s > 1.05 * pinned_jobs_per_s;
+bool pinned_is_faster(double pinned_jobs_per_s, double unpinned_jobs_per_s) {
+  return unpinned_jobs_per_s > 0 && pinned_jobs_per_s > 1.05 * unpinned_jobs_per_s;
 }
 
 ExecConfig SuccessiveHalving::best() const {
