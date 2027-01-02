@@ -1,0 +1,46 @@
+# What changes without a change here: new versions of the libraries CorePilot sets threads
+# for, and other Linux distributions. Runs every Monday; a failure is mailed by GitHub to
+# whoever last changed the schedule.
+name: weekly
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/weekly.yml', 'scripts/distro_test.sh', 'tests/distro.sh', 'scripts/release.sh']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  libraries:
+    uses: ./.github/workflows/tests.yml
+    with:
+      newest-libraries: true
+
+  distributions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: The published release, on other distributions
+        # What people download. Its checksum is compared with the one published beside it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/published"
+          gh release download --dir "$RUNNER_TEMP/published" --pattern 'corepilot-*-linux-x86_64.tar.gz*'
+          (cd "$RUNNER_TEMP/published" && sha256sum -c ./*.sha256)
+          scripts/distro_test.sh "$RUNNER_TEMP"/published/corepilot-*.tar.gz
+
+      - name: A release built from this commit, on the same
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/release.sh
+          scripts/distro_test.sh "$PWD"/dist/corepilot-*.tar.gz

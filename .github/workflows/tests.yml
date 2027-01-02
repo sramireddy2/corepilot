@@ -11,12 +11,18 @@ on:
   pull_request:
     paths-ignore: ['**.md']
   workflow_dispatch:
+  workflow_call:  # by weekly.yml
+    inputs:
+      newest-libraries:
+        description: Test every library, each in its newest version
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,11 +46,30 @@ jobs:
         run: sudo sysctl kernel.perf_event_paranoid=1
 
       - name: Install Python libraries
+        if: ${{ !inputs.newest-libraries }}
         # xgboost-cpu is XGBoost without its GPU parts, which are ten times the download.
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: \
             numpy==2.5.5 scipy==1.18.1 scikit-learn==1.10.0 joblib==1.6.0 threadpoolctl==3.8.0 xgboost-cpu==3.4.1
+
+      - name: Install every Python library, newest versions
+        # pip picks the newest ones that go together. TensorFlow wants a NumPy of its own.
+        # A library that cannot be imported fails here: the tests would only skip it.
+        if: ${{ inputs.newest-libraries }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: \
+            torch --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: \
+            numpy scipy scikit-learn joblib threadpoolctl xgboost-cpu polars lightgbm catboost duckdb numba
+          python3 -m venv "$RUNNER_TEMP/venv-tf"
+          "$RUNNER_TEMP/venv-tf/bin/pip" install --quiet --only-binary :all: tensorflow-cpu
+          "$RUNNER_TEMP/venv/bin/pip" list
+          "$RUNNER_TEMP/venv-tf/bin/pip" list | grep -iE '^(tensorflow|numpy)'
+          "$RUNNER_TEMP/venv/bin/python" -c 'import numpy, scipy, sklearn, joblib, threadpoolctl, xgboost, polars, torch, lightgbm, catboost, duckdb, numba'
+          "$RUNNER_TEMP/venv-tf/bin/python" -c 'import tensorflow'
+          echo "PYTHON_TF=$RUNNER_TEMP/venv-tf/bin/python" >> "$GITHUB_ENV"
 
       - name: Install R
         # Julia, Java, Go, Rust and CMake are there already.
@@ -73,5 +98,5 @@ jobs:
         run: |
           sudo systemd-run --quiet --pipe --wait --collect -p PAMName=login -p User="$USER" \
             -p WorkingDirectory="$PWD" --setenv=PATH="$PATH" --setenv=HOME="$HOME" \
-            --setenv=PYTHON="$RUNNER_TEMP/venv/bin/python" \
+            --setenv=PYTHON="$RUNNER_TEMP/venv/bin/python" --setenv=PYTHON_TF="${PYTHON_TF:-}" \
             bash -c 'echo "in $(cat /proc/self/cgroup)"; build/corepilot info | grep Cgroups; exec make e2e'
