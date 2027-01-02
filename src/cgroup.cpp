@@ -11,7 +11,6 @@
 #include <string_view>
 
 #include <fcntl.h>
-#include <pwd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -178,9 +177,13 @@ bool cgroup_is_plain_session(const std::string& path) {
 }
 
 bool user_lingers() {
-  const passwd* user = getpwuid(getuid());
-  if (!user || !user->pw_name || !*user->pw_name) return false;
-  return ::access((std::string("/var/lib/systemd/linger/") + user->pw_name).c_str(), F_OK) == 0;
+  // id, not getpwuid(): that one may load the system's own lookup libraries, which the
+  // statically linked program of a release must not do.
+  std::string user;
+  if (!run_quietly({"id", "-un"}, &user)) return false;
+  while (!user.empty() && user.back() == '\n') user.pop_back();
+  if (user.empty() || user.find('/') != std::string::npos) return false;
+  return ::access(("/var/lib/systemd/linger/" + user).c_str(), F_OK) == 0;
 }
 
 bool may_move_to_scope(const std::string& path) {

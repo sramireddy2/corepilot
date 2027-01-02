@@ -22,10 +22,23 @@ so CorePilot measures it on the real jobs instead of guessing.
 
 ## Quick start
 
-You need Linux (or WSL2 on Windows), g++ 13 or newer, and make. On Ubuntu 24.04:
-`sudo apt install git g++ make`.
+You need Linux, or WSL2 on Windows.
 
-**1. Build it.** This takes about a minute.
+**Without building it:** on an ordinary 64-bit PC (x86-64), download the archive from
+[the latest release](https://github.com/sramireddy2/corepilot/releases/latest), then:
+
+```bash
+tar -xzf corepilot-*-linux-x86_64.tar.gz
+cd corepilot-*-linux-x86_64
+./corepilot sweep --jobs try.json                          # 48 small jobs that come with it
+mkdir -p ~/.local/bin && cp corepilot ~/.local/bin/        # to call it from anywhere
+```
+
+It is one file that needs Linux 5.3 or newer and no other package. Go on with step 3; if
+`corepilot` is not found there, open a new terminal or log in again.
+
+**1. Or build it.** You need g++ 13 or newer and make; on Ubuntu 24.04:
+`sudo apt install git g++ make`. This takes about a minute.
 
 ```bash
 git clone https://github.com/sramireddy2/corepilot.git
@@ -63,9 +76,9 @@ finished 48 of 48 jobs in 8.74s (48 ok, 0 failed)
 If the jobs differ in other ways, list the commands: `"jobs": ["python3 train.py --lr 0.1",
 "python3 train.py --lr 0.2"]`.
 
-**4. Check, then run.** The first line, given in the `corepilot` folder, lets you call it from
-anywhere for as long as this terminal is open. Then go to the folder your commands expect to
-run in:
+**4. Check, then run.** The first line is for those who built it: given in the `corepilot`
+folder, it lets you call it from anywhere for as long as this terminal is open. Then go to
+the folder your commands expect to run in:
 
 ```bash
 export PATH="$PWD/build:$PATH"
@@ -132,6 +145,10 @@ make            # builds build/corepilot, build/burn (synthetic workload), build
 make check      # runs the unit tests
 make demo       # a small adaptive sweep with the synthetic workload
 ```
+
+`make release` builds the archive of a release in `dist/`, with programs linked statically, so
+that they do not depend on the distribution's libraries; see the top of `scripts/release.sh` for how to test
+those. It needs Debian's or Ubuntu's licence files, which go into the archive.
 
 On Windows, build and run inside WSL2. If the source folder is synced (OneDrive, Dropbox),
 keep build output out of it: `make BUILD=$HOME/.cache/corepilot-build`.
@@ -757,6 +774,7 @@ scripts/compare.sh   strategy comparison
 scripts/e2e.sh       end-to-end checks on real jobs
 scripts/fetch_hwloc_machines.sh, check_machines.py
                      compare hardware discovery with hwloc on its saved real machines
+scripts/release.sh   build the archive of a release
 scripts/vm_test.sh   run the real binary on emulated SMT and multi-socket machines
 tests/vm/            what goes into those machines: init, the test script, the packer
 ```

@@ -1,4 +1,5 @@
 build/
+dist/
 corepilot-logs/
 *.report.json
 __pycache__/

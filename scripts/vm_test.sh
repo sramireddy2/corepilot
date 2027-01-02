@@ -45,7 +45,8 @@ if [ -z "$KERNEL" ]; then
   done
 fi
 [ -r "$KERNEL" ] || { echo "no readable kernel image found; set KERNEL"; exit 2; }
-[ -x build/corepilot ] && [ -x build/burn ] || { echo "build first: make"; exit 2; }
+B=${BUILD:-build}
+[ -x "$B/corepilot" ] && [ -x "$B/burn" ] || { echo "build first: make"; exit 2; }
 
 W=$(mktemp -d) || exit 2
 trap 'rm -rf "$W"' EXIT
@@ -62,8 +63,8 @@ put() {  # put PROGRAM [NAME]: copy it to /bin with what it links
     [ -e "$S$lib" ] || cp -L "$lib" "$S$lib"
   done
 }
-put build/corepilot
-put build/burn
+put "$B/corepilot"
+put "$B/burn"
 put "$(command -v bash)"
 ln -s bash "$S/bin/sh"
 for tool in cat grep cut sort uniq sleep head tail tr sed ls wc mkdir rm taskset; do put "$(command -v $tool)"; done

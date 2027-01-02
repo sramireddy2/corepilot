@@ -8,6 +8,7 @@
 #   PYTHON_TF=/path/to/python      a Python that can import TensorFlow (it pins its own NumPy,
 #                                  so it usually lives in an environment of its own)
 #   RSCRIPT= JULIA= JAVA= CARGO=   where to find R, Julia, a JVM and Cargo, if not on PATH
+#   COREPILOT_TEST_BURN=FILE       another build of the synthetic workload (scripts/release.sh)
 #   HWLOC_MACHINES=DIR             hwloc's saved machines (scripts/fetch_hwloc_machines.sh prints
 #                                  the directory); default ~/.cache/corepilot-hwloc/...
 #
@@ -17,7 +18,7 @@
 set -u
 cd "$(dirname "$0")/.."
 B=${BUILD:-build}/corepilot
-BURN=${BUILD:-build}/burn
+BURN=${COREPILOT_TEST_BURN:-${BUILD:-build}/burn}
 PY=${PYTHON:-python3}
 export PYTHON=$PY BURN
 export COREPILOT_HOME=$(mktemp -d)
