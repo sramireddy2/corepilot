@@ -18,7 +18,11 @@ check "info finds the CPUs" "$out" '^Usable +CPUs [0-9]'
 out=$(./corepilot sweep --jobs try.json 2>&1; echo "exit $?")
 check "the example sweep finishes" "$out" '^finished 48 of 48 jobs .*\(48 ok, 0 failed\)'
 check "and exits 0" "$out" '^exit 0$'
-out=$(./corepilot profiles 2>&1);                  check "what it learned is kept" "$out" '[0-9]x[0-9]'
+if [ -w "${HOME:-/}" ]; then
+  out=$(./corepilot profiles 2>&1);                check "what it learned is kept" "$out" '[0-9]x[0-9]'
+else
+  check "it says that what it learned is not kept" "$out" 'cannot write profile store'
+fi
 
 ./corepilot sweep --jobs try.json --mode fixed --workers 2 --threads 2 --no-learn --log-dir /tmp/logs > /tmp/fixed 2>&1
 out=$(cat /tmp/logs/job-*.log 2>&1)

@@ -638,6 +638,21 @@ need more CPUs, hardware counters or an energy source are skipped there. Of the 
 libraries, NumPy, scikit-learn and XGBoost are installed for them; R, Julia, a JVM, Go, Rust
 and CMake are all there.
 
+`.github/workflows/weekly.yml` looks every Monday for what can break without a change here. It
+runs the same tests with every Python library, each in its newest version, and runs the
+latest release, as published, in containers of Ubuntu 20.04, Debian 11 and 13, Fedora,
+AlmaLinux 8, Rocky Linux 9, Amazon Linux 2023, openSUSE Leap, Arch and Alpine, one of them
+with a limit on CPU time and one as a user without a name or a home folder. To do that with
+an archive of your own, where Docker is installed:
+
+```bash
+scripts/distro_test.sh dist/corepilot-*-linux-x86_64.tar.gz                 # all of them
+scripts/distro_test.sh dist/corepilot-*-linux-x86_64.tar.gz debian:12       # or the ones named
+```
+
+Containers share the machine's kernel, so this shows that the program needs nothing from a
+distribution's own libraries, not how it does on that distribution's kernel.
+
 To run the real binary on kinds of machine this one is not, `scripts/vm_test.sh` boots
 three emulated ones in QEMU: two sockets of four cores with two threads a core and a NUMA
 node per socket, one such socket, and four sockets of two cores. Each is a Linux kernel
@@ -775,6 +790,8 @@ scripts/e2e.sh       end-to-end checks on real jobs
 scripts/fetch_hwloc_machines.sh, check_machines.py
                      compare hardware discovery with hwloc on its saved real machines
 scripts/release.sh   build the archive of a release
+scripts/distro_test.sh, tests/distro.sh
+                     run it in containers of other distributions
 scripts/vm_test.sh   run the real binary on emulated SMT and multi-socket machines
 tests/vm/            what goes into those machines: init, the test script, the packer
 ```

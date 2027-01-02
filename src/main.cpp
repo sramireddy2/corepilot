@@ -47,7 +47,7 @@ using namespace corepilot;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.3.1";
 
 std::vector<std::string> g_command_line;  // as given, for starting again inside a systemd scope
 
@@ -527,6 +527,21 @@ void print_run_report(const std::string& command, int threads, const std::string
   std::fputs(out.c_str(), stderr);
 }
 
+// Keeps a measurement for next time. Where that is impossible (no home directory, a full or
+// read-only disk) the jobs matter more: it is said once, and the work goes on.
+void remember(const ProfileStore& store, const ProfileRecord& record) {
+  static bool failed = false;
+  if (failed) return;
+  try {
+    store.append(record);
+  } catch (const Error& e) {
+    failed = true;
+    std::cout.flush();
+    std::cerr << std::format("note: {}: what is learned now is not kept for next time (COREPILOT_HOME names "
+                             "another folder; --no-learn keeps nothing)\n", e.what());
+  }
+}
+
 int cmd_run(Args& args) {
   std::string threads_opt = "auto", cpus_opt, name, app_opt = "auto";
   PinMode pin = PinMode::Auto;
@@ -646,8 +661,8 @@ int cmd_run(Args& args) {
 
   print_run_report(command_text, threads, why, placed, st, energy_text(meter, started, ended, 1));
   if (learn && threads > 0 && st.ok()) {
-    store.append(ProfileRecord{"run", workload, machine, ExecConfig{1, threads}, 1, st.elapsed_s,
-                               static_cast<long long>(std::time(nullptr))});
+    remember(store, ProfileRecord{"run", workload, machine, ExecConfig{1, threads}, 1, st.elapsed_s,
+                                  static_cast<long long>(std::time(nullptr))});
   }
   return st.term_signal != 0 ? 128 + st.term_signal : st.exit_code;
 }
@@ -1068,8 +1083,8 @@ int cmd_sweep(Args& args) {
                                human_bytes(mem_free_kb * 1024), s.memory_fit, s.memory_fit == 1 ? "" : "s");
     }
     if (o.learn && s.succeeded > 0 && !exec.interrupted()) {
-      store.append(ProfileRecord{"sweep", jobs.name, machine, cfg, s.succeeded, s.wall_s,
-                                 static_cast<long long>(std::time(nullptr)), exec.typical_job_kb()});
+      remember(store, ProfileRecord{"sweep", jobs.name, machine, cfg, s.succeeded, s.wall_s,
+                                    static_cast<long long>(std::time(nullptr)), exec.typical_job_kb()});
     }
     // Nothing has worked yet after several attempts: the command itself is probably broken.
     if (succeeded == 0 && failed >= std::min<size_t>(3, n)) aborted = true;

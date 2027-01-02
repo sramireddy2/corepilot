@@ -40,6 +40,7 @@ void ProfileStore::append(const ProfileRecord& r) const {
   if (!out) throw Error("cannot write profile store '" + path_ + "'");
   out << std::format("{}\t{}\t{}\t{}\t{}\t{}\t{:.6f}\t{}\t{}\n", clean(r.kind), clean(r.workload), clean(r.machine),
                      r.cfg.workers, r.cfg.threads, r.jobs, r.wall_s, r.unix_time, std::max(r.job_kb, 0L));
+  if (!out.flush()) throw Error("cannot write profile store '" + path_ + "'");  // a full disk
 }
 
 long ProfileStore::recent_job_kb(const std::string& kind, const std::string& workload) const {

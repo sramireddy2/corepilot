@@ -54,7 +54,8 @@ jobs:
             numpy==2.5.5 scipy==1.18.1 scikit-learn==1.10.0 joblib==1.6.0 threadpoolctl==3.8.0 xgboost-cpu==3.4.1
 
       - name: Install every Python library, newest versions
-        # pip picks the newest ones that go together. TensorFlow wants a NumPy of its own.
+        # pip picks the newest ones that go together. TensorFlow wants a NumPy of its own, and
+        # 2.22.1 does not start with NumPy 2.6 although it says that it may be used with it.
         # A library that cannot be imported fails here: the tests would only skip it.
         if: ${{ inputs.newest-libraries }}
         run: |
@@ -64,7 +65,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: \
             numpy scipy scikit-learn joblib threadpoolctl xgboost-cpu polars lightgbm catboost duckdb numba
           python3 -m venv "$RUNNER_TEMP/venv-tf"
-          "$RUNNER_TEMP/venv-tf/bin/pip" install --quiet --only-binary :all: tensorflow-cpu
+          "$RUNNER_TEMP/venv-tf/bin/pip" install --quiet --only-binary :all: tensorflow-cpu 'numpy<2.6'
           "$RUNNER_TEMP/venv/bin/pip" list
           "$RUNNER_TEMP/venv-tf/bin/pip" list | grep -iE '^(tensorflow|numpy)'
           "$RUNNER_TEMP/venv/bin/python" -c 'import numpy, scipy, sklearn, joblib, threadpoolctl, xgboost, polars, torch, lightgbm, catboost, duckdb, numba'

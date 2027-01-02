@@ -582,6 +582,12 @@ else
 fi
 
 echo "== failures, timeouts, interrupts"
+# A folder that cannot be made, for root either: its parent is a file.
+touch "$W/a-file"
+out=$(COREPILOT_HOME=$W/a-file/x $B sweep --jobs examples/omp_sweep.json --log-dir none 2>&1); is "a sweep that cannot keep what it learns exits 0" $? 0
+has "and runs every job" "$out" '^finished 48 of 48 jobs .*\(48 ok, 0 failed\)'
+is "and says so once" "$(printf '%s\n' "$out" | grep -c 'cannot write profile store')" 1
+out=$(COREPILOT_HOME=$W/a-file/x $B run --threads 1 -- sh -c 'exit 0' 2>&1); is "a command run that way keeps its own exit code" $? 0
 printf '{"jobs": [{"cmd": "exit 3", "repeat": 40}]}\n' > "$W/broken.json"
 out=$($B sweep --jobs "$W/broken.json" --no-learn --log-dir none 2>&1); code=$?
 is "a sweep whose jobs all fail exits 1" $code 1

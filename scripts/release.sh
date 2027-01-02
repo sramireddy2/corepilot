@@ -16,7 +16,7 @@
 # The jobs of those tests are the ordinary build/burn because some check that OpenMP is
 # recognised by the libraries a program loads, and a statically linked one loads none.
 #
-# The same sources and compiler give the same archive, byte for byte.
+# The same sources, compiler and C library give the same archive, byte for byte.
 # Nothing is published; that is done by hand.
 set -euo pipefail
 cd "$(dirname "$0")/.."
